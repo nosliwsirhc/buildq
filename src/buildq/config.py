@@ -331,7 +331,7 @@ class Config:
             "ramp_seconds": self.ramp_seconds, "starve_seconds": self.starve_seconds, "ci_first": self.ci_first,
             "make_room_for_ci": self.make_room_for_ci, "make_room_behind_agents": self.make_room_behind_agents,
             "ci_deadline": self.ci_deadline,
-            "scale_mem_with_cores": self.scale_mem_with_cores,
+            "scale_mem_with_cores": self.scale_mem_with_cores, "mem_percentile": self.mem_percentile,
             "make_room_spare_after": self.make_room_spare_after, "script_labels": sorted(self.script_labels),
             "key_env": list(self.key_env),
             "restartable_scripts": sorted(self.restartable_scripts),

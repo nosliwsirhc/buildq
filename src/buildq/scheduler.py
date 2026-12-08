@@ -168,6 +168,14 @@ class SchedulerMixin:
         if t.mem_given is not None and t.mem_given > t.mem_base:  # a given size may raise, never lower
             t.mem_base, t.mem_cores = t.mem_given, max(t.mem_cores, t.want)
             t.est_src = f"{t.est_src}; memory given"
+        if t.attempts_peak:  # stopped and queued again: it is planned at least at what it reached before
+            lane = self.lane(t.lane)
+            seen = int(t.attempts_peak * self.cfg.mem_margin) + 256 * MIB
+            if lane.mem_cap and self._runner_enforces_mem_cap(self.runner):
+                seen = min(seen, max(lane.mem_cap, t.mem_base))
+            if seen > t.mem_base:
+                t.mem_base, t.mem_cores = seen, max(t.mem_cores, t.want)
+                t.est_src = f"{t.est_src}; at least its earlier attempt's peak"
         t.est_mem = self.mem_for(t, t.granted if t.state in ("starting", "running") and t.granted else t.need)
 
     def mem_for(self, t: Ticket, cores: int) -> int:

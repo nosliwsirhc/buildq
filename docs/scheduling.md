@@ -108,13 +108,6 @@ cores than its peak was measured with, a build is planned at proportionally more
 `MemoryMax`, and the cores it starts with are cut to what memory allows: a full build compiles many
 crates at once.
 
-`mem_percentile` below 100 (say 95) plans a command with at least 20 measured runs at that
-percentile of its last 100 runs' peaks within `history_days` instead of the largest, with the same
-margin; days' biggest runs older than those 100 are left out of that sample. It holds less room for the rare big run (a
-full rebuild): such a run goes past its plan, is planned at its lane's `MemoryMax` from then on, and
-`shed_memory` gives memory back if the machine runs short anyway. A run killed for memory still
-raises the plan as before. The status shows it as "95th percentile of the last N runs".
-
 `scale_mem_with_cores = "never"` turns that scaling off. On the maintainer's workstation, a warm
 build's peak rarely grew with its cores, and far less than in proportion when it did: a median of
 x1.0, and a few commands x1.2 to x1.6 at 4 to 8 times the cores. A replay of the heavy lane's
@@ -123,6 +116,18 @@ builds going past their plan (about 2.4% of them instead of 1.7%). `"always"` (t
 scaling. buildq doesn't try to tell a warm build from a full one for this: Cargo's output can live in
 a folder set by a flag, two environment variables or a config file, and its layout inside is
 Cargo's own.
+
+`mem_percentile` below 100 (say 95) plans a command with at least 20 measured runs, none of them
+killed for memory, at that percentile of its last 100 runs' peaks within `history_days` instead of
+the largest, with the same margin; days' biggest runs older than those 100 are left out of that
+sample. It holds less room for the rare big run (a full rebuild). Such a run goes past its plan: it
+is planned at its lane's `MemoryMax` for the rest of that run where that cap is enforced, and at
+least at the peak it reached if it is stopped and queued again. Until it is replanned it can take
+room promised to other builds: `slice_guard` then holds the builds' slice back so the machine keeps
+half of `mem_floor`, and the kernel may kill a build inside it (possibly another one), and
+`shed_memory` pauses or stops builds if memory runs short anyway. The status shows the plan as
+"percentile 95 of the last N runs". With `scale_mem_with_cores = "always"` the chosen run's peak is
+still scaled by its cores, so the plan can come out higher than the largest run's.
 
 On the maintainer's workstation, `"never"` was tried for three days from 2026-11-17, after a
 baseline day under `"always"` (#67). It was to be switched back at once on an OOM kill, a memory
