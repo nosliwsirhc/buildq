@@ -10,7 +10,6 @@ import io
 import json
 import os
 import re
-import shlex
 import shutil
 import ssl
 import subprocess
@@ -258,9 +257,14 @@ def install_prefix(meta: dict) -> str:
     libdir = _running_libdir()
     recorded = meta.get("prefix")
     if not recorded:
-        if libdir:
-            return os.path.dirname(os.path.dirname(libdir))
-        return os.path.join(os.path.expanduser("~"), ".local")
+        # Don't guess from the resolved folder: with a linked `lib` its grandparent isn't the prefix.
+        default = os.path.join(os.path.expanduser("~"), ".local")
+        if libdir is None or os.path.realpath(os.path.join(default, "lib", "buildq")) == libdir:
+            return default
+        raise UpdateError(
+            f"install.json records no prefix, and this buildq (running from {libdir}) isn't installed in "
+            f"{default}; not guessing one. Re-run install.sh with the PREFIX you installed it with."
+        )
     recorded = str(recorded)
     if not os.path.isabs(recorded) or not os.path.isdir(recorded):
         raise UpdateError(
@@ -268,10 +272,9 @@ def install_prefix(meta: dict) -> str:
             "not installing there. Re-run install.sh to correct the record."
         )
     if libdir and os.path.realpath(os.path.join(recorded, "lib", "buildq")) != libdir:
-        running = shlex.quote(os.path.dirname(os.path.dirname(libdir)))
         raise UpdateError(
             f"install.json records the prefix {recorded!r}, but this buildq runs from {libdir}; "
-            f"not installing there. Re-run install.sh (PREFIX={running}) to correct the record."
+            "not installing there. Re-run install.sh with the PREFIX you installed it with."
         )
     return recorded
 

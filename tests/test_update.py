@@ -288,7 +288,7 @@ class GitAndInstallerUpdateTest(unittest.TestCase):
         self.assertEqual(update.install_meta_path(), os.path.join(self.state, "install.json"))
 
     def test_update_refuses_a_recorded_prefix_that_is_not_the_running_install(self):
-        sha2 = self._push_upstream_commit("v2-prefix")
+        self._push_upstream_commit("v2-prefix")
         elsewhere = os.path.realpath(os.path.join(self.base, "elsewhere", ".local", "lib", "buildq"))
         with mock.patch.object(update, "_running_libdir", return_value=elsewhere):
             rc, _, err = self._run_update()
@@ -296,7 +296,6 @@ class GitAndInstallerUpdateTest(unittest.TestCase):
         self.assertIn("but this buildq runs from", err)
         # Refused before anything moved: the checkout wasn't fast-forwarded and nothing was installed.
         self.assertEqual(self._git(self.checkout, "rev-parse", "HEAD").strip(), self.sha1)
-        self.assertNotEqual(self.sha1, sha2)
         self.assertFalse(os.path.exists(self.install_log))
 
     def test_update_refuses_a_recorded_prefix_that_no_longer_exists(self):
@@ -339,10 +338,15 @@ class InstallPrefixTest(unittest.TestCase):
             here_lib = os.path.join(here, "lib", "buildq")
             with mock.patch.object(update, "_running_libdir", return_value=here_lib):
                 self.assertEqual(update.install_prefix({"prefix": here}), here)
-                self.assertEqual(update.install_prefix({}), here)
-                with self.assertRaises(update.UpdateError) as cm:
+                with self.assertRaises(update.UpdateError):
                     update.install_prefix({"prefix": there})
-                self.assertIn(f"PREFIX={here}", str(cm.exception))
+                # No record: ~/.local only when that is where this buildq runs; otherwise no guessing.
+                with mock.patch.dict(os.environ, {"HOME": tmp}), self.assertRaises(update.UpdateError):
+                    update.install_prefix({})
+            home_lib = os.path.join(tmp, ".local", "lib", "buildq")
+            with mock.patch.object(update, "_running_libdir", return_value=home_lib), \
+                    mock.patch.dict(os.environ, {"HOME": tmp}):
+                self.assertEqual(update.install_prefix({}), os.path.join(tmp, ".local"))
             with mock.patch.object(update, "_running_libdir", return_value=None):
                 self.assertEqual(update.install_prefix({"prefix": there}), there)
                 for bad in (os.path.join(tmp, "gone"), "relative/.local", "."):
