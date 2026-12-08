@@ -40,7 +40,7 @@ class Ticket:
     PERSIST = ("id", "name", "argv", "cwd", "lane", "key", "label", "notify", "submitted", "priority", "timeout",
                "workspace", "disk_paths", "submission", "attached", "grant_area", "rlimits", "umask", "exec_argv", "cold", "cores_given", "mem_given", "state", "started", "ended", "exit", "oom",
                "timed_out", "error", "unit", "cg", "runner", "pid", "pid_start", "nice", "cap_killed", "cancel_requested", "want",
-               "need", "rigid", "est_mem", "start_plan", "start_cores", "outgrown_at", "breached_at", "breaches", "start_rule", "start_base", "start_base_cores", "start_rigid", "started_max_cores", "ended_rule", "peak_swap", "tail_used", "mem_base", "mem_cores", "est_src", "peak_mem_cores", "granted", "max_granted", "jobserver", "tokens_out",
+               "need", "rigid", "est_mem", "start_plan", "start_cores", "outgrown_at", "breached_at", "breaches", "start_rule", "start_base", "start_base_cores", "start_rigid", "started_max_cores", "ended_rule", "peak_swap", "tail_used", "mem_base", "mem_seen", "mem_cores", "est_src", "peak_mem_cores", "granted", "max_granted", "jobserver", "tokens_out",
                "elastic", "max_log", "mem_peak", "peak_cores", "avg_cores", "measured", "mem_wait_some",
                "mem_wait_full", "mem_high", "source", "dedupe", "caller", "frozen", "frozen_at", "requeues",
                "requeue_pending", "shed_error", "restartable", "joiners", "answered", "interests", "followed",
@@ -265,7 +265,7 @@ class Ticket:
         if "start_rigid" not in rec and (t.started or t.start_rule):  # (saved by an older daemon: #63)
             t.start_rigid = bool(t.rigid)
         for name in ("peak_swap", "tail_used", "start_plan", "start_cores", "started_max_cores", "breaches",
-                     "start_base", "start_base_cores"):
+                     "start_base", "start_base_cores", "mem_seen"):
             setattr(t, name, int(common.sane_count(getattr(t, name)) or 0))
         t.outgrown_at, t.breached_at = common.sane_count(t.outgrown_at), common.sane_count(t.breached_at)
         waited = t.waited_by if isinstance(t.waited_by, dict) else {}
