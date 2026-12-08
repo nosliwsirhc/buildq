@@ -213,12 +213,14 @@ class Cores(DaemonCase):
         self.assertEqual((t.want, t.need, t.granted), (3, 3, 3))
 
     def test_a_build_queued_again_is_planned_at_least_at_its_earlier_peak(self):
-        self.daemon.cfg.mem_percentile = 95
         t = self.submit(mem="1G")
         t.attempts_peak = 22 * GIB
         cores = t.mem_cores
         self.daemon.estimate(t, self.now)
         self.assertEqual(t.mem_cores, cores)
+        t.attempts_peak = 40 * GIB  # past the heavy lane's MemoryMax (26G): planned at the cap
+        self.daemon.estimate(t, self.now)
+        self.assertEqual(t.est_mem, 26 * GIB)
         self.assertGreaterEqual(t.est_mem, 22 * GIB)
         self.assertIn("earlier attempt", t.est_src)
 

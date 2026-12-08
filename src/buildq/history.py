@@ -147,8 +147,7 @@ class History:
         which the build can't exceed anyway. With mem_percentile under 100, at least
         PERCENTILE_MIN_RUNS measured successful runs among its last KEEP within history_days, and
         no kill for memory within history_days, that percentile of their peaks instead, which can
-        be below a seen peak. A cold build counts at least as the
-        lane default.
+        be below a seen peak. A cold build counts at least as the lane default.
 
         Cores: a run that used nearly all the cores it was given ("saturated") could have used
         more, so the build wants half as many again; a run that left cores idle wants a little

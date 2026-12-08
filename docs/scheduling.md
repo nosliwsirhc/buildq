@@ -121,14 +121,19 @@ Cargo's own.
 `mem_percentile` below 100 (a whole number, say 95) plans a command with at least 20 measured
 successful runs among its last 100 within `history_days`, and no kill for memory within
 `history_days`, at that percentile of those runs' peaks instead of the largest, with the same
-margin; days' biggest runs older than those 100, and failed runs, are left out of that sample. It holds less room for the rare big run (a full rebuild). Such a run goes past its plan: it
-is planned at its lane's `MemoryMax` for the rest of that run where that cap is enforced, and at
-least at the peak it reached if it is stopped and queued again. Until it is replanned it can take
-room promised to other builds: `slice_guard` then holds the builds' slice back so the machine keeps
-half of `mem_floor`, and the kernel may kill a build inside it (possibly another one), and
-`shed_memory` pauses or stops builds if memory runs short anyway. The status shows the plan as
-"percentile 95 of the last N successful runs". With `scale_mem_with_cores = "always"` the chosen run's peak is
-still scaled by its cores, so the plan can come out higher than the largest run's.
+margin; days' biggest runs older than those 100, and failed runs, are left out of that sample. It
+holds less room for the rare big run (a full rebuild). Such a run goes past its plan: it is planned
+at its lane's `MemoryMax` for the rest of that run where that cap is enforced. Until it is
+replanned it can take room promised to other builds: `slice_guard` then holds the builds' slice
+back so the machine keeps half of `mem_floor`, and the kernel may kill a build inside it (possibly
+another one), and `shed_memory` pauses or stops builds if memory runs short anyway. The status
+shows the plan as "percentile 95 of the last N successful runs". With
+`scale_mem_with_cores = "always"` the chosen run's peak is still scaled by its cores, so the plan
+can come out higher than the largest run's.
+
+Whatever `mem_percentile` is, a build that is stopped and queued again (to free memory, or to make
+room for a CI job's build) is planned at least at the peak it reached before, with the margin, up
+to its lane's `MemoryMax` where that cap is enforced.
 
 On the maintainer's workstation, `"never"` was tried for three days from 2026-11-17, after a
 baseline day under `"always"` (#67). It was to be switched back at once on an OOM kill, a memory

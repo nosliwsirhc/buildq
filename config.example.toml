@@ -141,12 +141,12 @@ history_keys = 2000
 mem_margin = 1.15
 # Plan a command with at least 20 measured successful runs among its last 100 within history_days,
 # and no kill for memory within history_days, at this whole-number percentile of their peaks
-# instead of the largest: 95 lets go
-# of the rare big run, such as a full rebuild. Such a run goes past its plan: it is planned at its
-# lane's MemoryMax for the rest of that run (where that cap is enforced), and at least at its peak
-# if it is stopped and queued again. Until it is replanned it can take room other builds were
-# promised; slice_guard and shed_memory then decide what gives way, and a kill inside the slice can
-# hit another build. 100 (the default) plans at the largest.
+# instead of the largest: 95 lets go of the rare big run, such as a full rebuild. Such a run goes
+# past its plan: it is planned at its lane's MemoryMax for the rest of that run (where that cap is
+# enforced). Until it is replanned it can take room other builds were promised; slice_guard and
+# shed_memory then decide what gives way, and a kill inside the slice can hit another build.
+# 100 (the default) plans at the largest. (At any setting, a build stopped and queued again is
+# planned at least at the peak it reached.)
 mem_percentile = 100
 
 # ---- Running builds -------------------------------------------------------------------------
