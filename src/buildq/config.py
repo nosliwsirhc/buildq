@@ -44,6 +44,7 @@ DEFAULTS = {
     "history_days": 30,
     "history_keys": 2000,
     "mem_margin": 1.15,
+    "mem_percentile": 100,
     "max_log": "64M",
     "slice": "buildq.slice",
     "slice_guard": True,
@@ -226,6 +227,7 @@ class Config:
         self.history_days = common.number(d["history_days"], "history_days", 1, 3650)
         self.history_keys = common.number(d["history_keys"], "history_keys", 10, 1_000_000, integer=True)
         self.mem_margin = common.number(d["mem_margin"], "mem_margin", 1, 10)
+        self.mem_percentile = common.number(d["mem_percentile"], "mem_percentile", 50, 100, integer=True)
         self.max_log = common.parse_size(d["max_log"])
         self.slice = str(d["slice"])
         if not re.fullmatch(r"[A-Za-z0-9_.\-]+\.slice", self.slice):
@@ -329,7 +331,7 @@ class Config:
             "ramp_seconds": self.ramp_seconds, "starve_seconds": self.starve_seconds, "ci_first": self.ci_first,
             "make_room_for_ci": self.make_room_for_ci, "make_room_behind_agents": self.make_room_behind_agents,
             "ci_deadline": self.ci_deadline,
-            "scale_mem_with_cores": self.scale_mem_with_cores,
+            "scale_mem_with_cores": self.scale_mem_with_cores, "mem_percentile": self.mem_percentile,
             "make_room_spare_after": self.make_room_spare_after, "script_labels": sorted(self.script_labels),
             "key_env": list(self.key_env),
             "restartable_scripts": sorted(self.restartable_scripts),
