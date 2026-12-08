@@ -214,15 +214,23 @@ class Cores(DaemonCase):
 
     def test_a_build_queued_again_is_planned_at_least_at_its_earlier_peak(self):
         t = self.submit(mem="1G")
+        cores, base = t.mem_cores, t.mem_base
         t.attempts_peak = 22 * GIB
-        cores = t.mem_cores
         self.daemon.estimate(t, self.now)
-        self.assertEqual(t.mem_cores, cores)
+        self.assertEqual(t.est_mem, int(22 * GIB * 1.15) + 256 * common.MIB)
+        self.assertIn("earlier attempt", t.est_src)
+        self.assertEqual((t.mem_cores, t.mem_base), (cores, base))  # a floor: what scales stays as it was
+        self.assertGreaterEqual(self.daemon.mem_for(t, 1), t.mem_seen)
         t.attempts_peak = 40 * GIB  # past the heavy lane's MemoryMax (26G): planned at the cap
         self.daemon.estimate(t, self.now)
         self.assertEqual(t.est_mem, 26 * GIB)
-        self.assertGreaterEqual(t.est_mem, 22 * GIB)
-        self.assertIn("earlier attempt", t.est_src)
+
+    def test_an_earlier_peak_is_not_scaled_by_cores(self):
+        t = self.submit(mem="1G")
+        t.mem_base, t.mem_cores, t.rigid = GIB, 1, False
+        t.mem_seen = 10 * GIB
+        self.daemon.cfg.scale_mem_with_cores = "always"
+        self.assertEqual(self.daemon.mem_for(t, 2), 10 * GIB)  # not 20G: the floor isn't scaled
 
     def test_given_memory_can_raise_but_not_lower_the_estimate(self):
         self.assertEqual(self.submit(mem="1G").est_mem, 20 * GIB)

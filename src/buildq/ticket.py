@@ -121,6 +121,7 @@ class Ticket:
         self.est_mem = 0
         self.mem_base = 0   # the memory estimate at mem_cores cores
         self.mem_cores = 1
+        self.mem_seen = 0   # the least it is planned at, whatever its cores: an earlier attempt's peak
         self.est_src = ""
         self.granted = 0
         self.max_granted = 0
