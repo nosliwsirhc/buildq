@@ -236,13 +236,49 @@ def _detect_existing_skill() -> bool:
         return False
 
 
+def _running_prefix() -> str | None:
+    """The prefix this buildq was installed into, or None when it runs from a source checkout.
+
+    install.sh puts each release in `<prefix>/lib/buildq/<release>/buildq/`."""
+    release = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    libdir = os.path.dirname(release)
+    lib = os.path.dirname(libdir)
+    if os.path.basename(libdir) != "buildq" or os.path.basename(lib) != "lib":
+        return None
+    return os.path.dirname(lib)
+
+
+def install_prefix(meta: dict) -> str:
+    """Where an update installs: the recorded prefix, checked against the install that is running.
+
+    install.json can be wrong (buildq#99: a test run inside a queued job wrote its temporary prefix
+    there, and an update then moved the live daemon and shims into that folder), so refuse a recorded
+    prefix that no longer exists or that isn't where this buildq is installed."""
+    recorded = meta.get("prefix")
+    running = _running_prefix()
+    if recorded:
+        recorded = str(recorded)
+        if running and os.path.realpath(recorded) != os.path.realpath(running):
+            raise UpdateError(
+                f"install.json records the prefix {recorded}, but this buildq is installed in {running}; "
+                f"not installing there. Re-run install.sh (PREFIX={running}) to correct the record."
+            )
+        if not os.path.isdir(recorded):
+            raise UpdateError(
+                f"install.json records the prefix {recorded}, which doesn't exist; not installing there. "
+                "Re-run install.sh to correct the record."
+            )
+        return recorded
+    return running or os.path.join(os.path.expanduser("~"), ".local")
+
+
 def _run_installer(source_dir: str, meta: dict, *, commit: str | None, repo: str, branch: str,
                    preserve_source_dir: bool = False) -> None:
     installer = os.path.join(source_dir, "install.sh")
     if not os.path.isfile(installer):
         raise UpdateError(f"installer not found at {installer}")
 
-    prefix = meta.get("prefix") or os.path.join(os.path.expanduser("~"), ".local")
+    prefix = install_prefix(meta)
     python = meta.get("python") or sys.executable
     cmd = ["/bin/sh", installer]
     if meta.get("shims") or _detect_existing_shims(prefix):
@@ -533,7 +569,8 @@ def cmd_update(args) -> int:
     repo = getattr(args, "repo", None) or meta.get("repo") or DEFAULT_REPO
     branch = getattr(args, "branch", None) or meta.get("branch") or DEFAULT_BRANCH
     source_dir = meta.get("source_dir")
-    has_git_dir = bool(source_dir and os.path.isdir(os.path.join(str(source_dir), ".git")))
+    # exists, not isdir: in a git worktree `.git` is a file.
+    has_git_dir = bool(source_dir and os.path.exists(os.path.join(str(source_dir), ".git")))
 
     if getattr(args, "status", False):
         res = {
@@ -583,6 +620,8 @@ def cmd_update(args) -> int:
                 return 0
 
         try:
+            if not check_only:
+                install_prefix(meta)  # refuse a wrong recorded prefix before touching the checkout
             use_git = (source_pref == "git") or (source_pref == "auto" and has_git_dir)
             if use_git:
                 if not has_git_dir:

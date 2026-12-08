@@ -21,6 +21,13 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 from buildq import client, update  # noqa: E402
 
 
+def _without_buildq_settings(env) -> None:
+    """Drop BUILDQ_* settings, which point at the real install: a queued job's supervisor sets
+    BUILDQ_STATE_DIR, and with it a test's install.json went to the live state folder (buildq#99)."""
+    for key in [k for k in env if k.startswith("BUILDQ_")]:
+        del env[key]
+
+
 def _make_tarball(entries: dict[str, bytes | str | tuple[str, str]]) -> bytes:
     """Build an in-memory .tar.gz archive.
 
@@ -128,6 +135,7 @@ class GitAndInstallerUpdateTest(unittest.TestCase):
             "INSTALL_LOG": self.install_log,
         })
         self._env_patch.start()
+        _without_buildq_settings(os.environ)  # patch.dict puts them back on stop
 
     def tearDown(self):
         self._env_patch.stop()
@@ -280,6 +288,34 @@ class GitAndInstallerUpdateTest(unittest.TestCase):
             self.assertEqual(data["latest"], new_sha)
             self.assertEqual(update.load_install_meta()["commit"], new_sha)
 
+    def test_state_stays_in_the_test_home(self):
+        self.assertEqual(update.install_meta_path(), os.path.join(self.state, "install.json"))
+
+    def test_update_refuses_a_recorded_prefix_that_is_not_the_running_install(self):
+        sha2 = self._push_upstream_commit("v2-prefix")
+        other = os.path.join(self.base, "elsewhere", ".local")
+        os.makedirs(other)
+        with mock.patch.object(update, "_running_prefix", return_value=other):
+            rc, _, err = self._run_update()
+        self.assertEqual(rc, 1)
+        self.assertIn("not installing there", err)
+        # Refused before anything moved: the checkout wasn't fast-forwarded and nothing was installed.
+        self.assertEqual(self._git(self.checkout, "rev-parse", "HEAD").strip(), self.sha1)
+        self.assertNotEqual(self.sha1, sha2)
+        self.assertFalse(os.path.exists(self.install_log))
+
+    def test_update_refuses_a_recorded_prefix_that_no_longer_exists(self):
+        self._push_upstream_commit("v2-gone")
+        with open(os.path.join(self.state, "install.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+        meta["prefix"] = os.path.join(self.base, "gone", ".local")
+        with open(os.path.join(self.state, "install.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f)
+        rc, _, err = self._run_update()
+        self.assertEqual(rc, 1)
+        self.assertIn("doesn't exist", err)
+        self.assertEqual(self._git(self.checkout, "rev-parse", "HEAD").strip(), self.sha1)
+
     def test_status_json(self):
         rc, out, _ = self._run_update("--status", "--json")
         self.assertEqual(rc, 0)
@@ -287,6 +323,34 @@ class GitAndInstallerUpdateTest(unittest.TestCase):
         self.assertEqual(data["status"], "status")
         self.assertEqual(data["installed"], self.sha1)
         self.assertEqual(data["source_dir"], self.checkout)
+
+
+class InstallPrefixTest(unittest.TestCase):
+    def test_running_prefix_follows_the_install_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = os.path.realpath(os.path.join(tmp, "p", ".local"))
+            module = os.path.join(prefix, "lib", "buildq", "v-abc123", "buildq", "update.py")
+            with mock.patch.object(update, "__file__", module):
+                self.assertEqual(update._running_prefix(), prefix)
+            with mock.patch.object(update, "__file__", os.path.join(tmp, "checkout", "src", "buildq", "update.py")):
+                self.assertIsNone(update._running_prefix())
+
+    def test_install_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            here, there = os.path.join(tmp, "here"), os.path.join(tmp, "there")
+            os.makedirs(here)
+            os.makedirs(there)
+            with mock.patch.object(update, "_running_prefix", return_value=here):
+                self.assertEqual(update.install_prefix({"prefix": here}), here)
+                self.assertEqual(update.install_prefix({}), here)
+                with self.assertRaises(update.UpdateError):
+                    update.install_prefix({"prefix": there})
+            with mock.patch.object(update, "_running_prefix", return_value=None):
+                self.assertEqual(update.install_prefix({"prefix": there}), there)
+                with self.assertRaises(update.UpdateError):
+                    update.install_prefix({"prefix": os.path.join(tmp, "gone")})
+                with mock.patch.dict(os.environ, {"HOME": tmp}):
+                    self.assertEqual(update.install_prefix({}), os.path.join(tmp, ".local"))
 
 
 class RealInstallMetadataTest(unittest.TestCase):
@@ -297,6 +361,7 @@ class RealInstallMetadataTest(unittest.TestCase):
             state = os.path.join(home, ".local", "state", "buildq")
             os.makedirs(home, exist_ok=True)
             env = os.environ.copy()
+            _without_buildq_settings(env)
             env.update({
                 "HOME": home,
                 "PREFIX": prefix,
