@@ -173,8 +173,8 @@ class SchedulerMixin:
             seen = int(t.attempts_peak * self.cfg.mem_margin) + 256 * MIB
             if lane.mem_cap and self._runner_enforces_mem_cap(self.runner):
                 seen = min(seen, max(lane.mem_cap, t.mem_base))
-            if seen > t.mem_base:
-                t.mem_base, t.mem_cores = seen, max(t.mem_cores, t.want)
+            if seen > t.mem_base:  # (its cores stay as they were: scaling may only raise it further)
+                t.mem_base = seen
                 t.est_src = f"{t.est_src}; at least its earlier attempt's peak"
         t.est_mem = self.mem_for(t, t.granted if t.state in ("starting", "running") and t.granted else t.need)
 

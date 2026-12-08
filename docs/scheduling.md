@@ -43,7 +43,8 @@ block those behind it. While the queue is paused (`buildq pause`), nothing new s
 
 ## When memory runs short anyway
 
-Admission never overcommits, but other work can grow after a
+Admission never overcommits what builds are planned at (with `mem_percentile` below 100, a rare
+big run can go past its plan; see Estimates), but other work can grow after a
 build starts: CI jobs, containers, a session. With `shed_memory` on (the default):
 
 - Below half of `mem_floor` available and still falling, buildq pauses the newest build holding
@@ -117,16 +118,16 @@ scaling. buildq doesn't try to tell a warm build from a full one for this: Cargo
 a folder set by a flag, two environment variables or a config file, and its layout inside is
 Cargo's own.
 
-`mem_percentile` below 100 (say 95) plans a command with at least 20 measured runs, none of them
-killed for memory, at that percentile of its last 100 runs' peaks within `history_days` instead of
-the largest, with the same margin; days' biggest runs older than those 100 are left out of that
-sample. It holds less room for the rare big run (a full rebuild). Such a run goes past its plan: it
+`mem_percentile` below 100 (a whole number, say 95) plans a command with at least 20 measured
+successful runs among its last 100 within `history_days`, and no kill for memory within
+`history_days`, at that percentile of those runs' peaks instead of the largest, with the same
+margin; days' biggest runs older than those 100, and failed runs, are left out of that sample. It holds less room for the rare big run (a full rebuild). Such a run goes past its plan: it
 is planned at its lane's `MemoryMax` for the rest of that run where that cap is enforced, and at
 least at the peak it reached if it is stopped and queued again. Until it is replanned it can take
 room promised to other builds: `slice_guard` then holds the builds' slice back so the machine keeps
 half of `mem_floor`, and the kernel may kill a build inside it (possibly another one), and
 `shed_memory` pauses or stops builds if memory runs short anyway. The status shows the plan as
-"percentile 95 of the last N runs". With `scale_mem_with_cores = "always"` the chosen run's peak is
+"percentile 95 of the last N successful runs". With `scale_mem_with_cores = "always"` the chosen run's peak is
 still scaled by its cores, so the plan can come out higher than the largest run's.
 
 On the maintainer's workstation, `"never"` was tried for three days from 2026-11-17, after a

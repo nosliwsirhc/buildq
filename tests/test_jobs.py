@@ -216,7 +216,9 @@ class Cores(DaemonCase):
         self.daemon.cfg.mem_percentile = 95
         t = self.submit(mem="1G")
         t.attempts_peak = 22 * GIB
+        cores = t.mem_cores
         self.daemon.estimate(t, self.now)
+        self.assertEqual(t.mem_cores, cores)
         self.assertGreaterEqual(t.est_mem, 22 * GIB)
         self.assertIn("earlier attempt", t.est_src)
 
@@ -750,55 +752,62 @@ class Estimates(DaemonCase):
         self.assertGreater(self.estimate().mem, 18 * GIB)
 
     def test_a_percentile_lets_go_of_a_rare_big_run(self):
-        self.daemon.cfg.mem_percentile = 95
-        self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": 18 * GIB, "peak_cores": 8})
+        self.daemon.cfg.mem_percentile = config.Config({"mem_percentile": 95}, 64 * GIB, 16).mem_percentile
+        self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": 18 * GIB, "peak_cores": 8, "exit": 0})
         for _ in range(20):
-            self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": GIB, "peak_cores": 1})
+            self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": GIB, "peak_cores": 1, "exit": 0})
         e = self.estimate()
         self.assertEqual(e.mem, int(GIB * 1.15) + 256 * common.MIB)
-        self.assertEqual(e.source, "percentile 95 of the last 21 runs")
+        self.assertEqual(e.source, "percentile 95 of the last 21 successful runs")
 
     def test_a_percentile_from_exactly_twenty_runs(self):
-        self.daemon.cfg.mem_percentile = 95
+        self.daemon.cfg.mem_percentile = config.Config({"mem_percentile": 95}, 64 * GIB, 16).mem_percentile
         for peak in range(1, 21):  # 1G .. 20G: the 19th of 20 is the 95th percentile
-            self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": peak * GIB, "peak_cores": 1})
+            self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": peak * GIB, "peak_cores": 1, "exit": 0})
         self.assertEqual(self.estimate().mem, int(19 * GIB * 1.15) + 256 * common.MIB)
 
     def test_a_percentile_leaves_out_unmeasured_runs(self):
-        self.daemon.cfg.mem_percentile = 95
-        self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": 18 * GIB, "peak_cores": 8})
+        self.daemon.cfg.mem_percentile = config.Config({"mem_percentile": 95}, 64 * GIB, 16).mem_percentile
+        self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": 18 * GIB, "peak_cores": 8, "exit": 0})
         for _ in range(20):
             self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": GIB, "peak_cores": 1,
-                                     "mem_measured": False})
+                                     "mem_measured": False, "exit": 0})
         self.assertGreater(self.estimate().mem, 18 * GIB)  # one measured run: the largest counts
 
     def test_a_percentile_keeps_the_largest_after_a_kill_without_a_cap(self):
-        self.daemon.cfg.mem_percentile = 95
+        self.daemon.cfg.mem_percentile = config.Config({"mem_percentile": 95}, 64 * GIB, 16).mem_percentile
         for _ in range(30):
-            self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": 4 * GIB, "peak_cores": 1})
+            self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": 4 * GIB, "peak_cores": 1, "exit": 0})
         self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": 16 * GIB, "peak_cores": 1, "oom": True})
         e = self.daemon.history.estimate("k", self.daemon.cfg.lanes["heavy"], self.daemon.cfg, 32, False, False,
                                          self.now)
         self.assertGreaterEqual(e.mem, 24 * GIB)  # 16G x 1.5, not the 4G the percentile would pick
 
     def test_a_percentile_needs_enough_runs(self):
-        self.daemon.cfg.mem_percentile = 95
-        self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": 18 * GIB, "peak_cores": 8})
+        self.daemon.cfg.mem_percentile = config.Config({"mem_percentile": 95}, 64 * GIB, 16).mem_percentile
+        self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": 18 * GIB, "peak_cores": 8, "exit": 0})
         for _ in range(18):  # nineteen runs in all: too few, so the largest counts
-            self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": GIB, "peak_cores": 1})
+            self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": GIB, "peak_cores": 1, "exit": 0})
         self.assertGreater(self.estimate().mem, 18 * GIB)
 
     def test_a_percentile_still_learns_from_a_kill_for_memory(self):
-        self.daemon.cfg.mem_percentile = 95
+        self.daemon.cfg.mem_percentile = config.Config({"mem_percentile": 95}, 64 * GIB, 16).mem_percentile
         for _ in range(29):
-            self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": GIB, "peak_cores": 1})
+            self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": GIB, "peak_cores": 1, "exit": 0})
         self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": GIB, "peak_cores": 1, "oom": True})
         self.assertGreaterEqual(self.estimate().mem, 20 * GIB)  # the heavy lane's default at least
+
+    def test_a_percentile_leaves_out_failed_runs(self):
+        self.daemon.cfg.mem_percentile = 95
+        for _ in range(19):
+            self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": 200 * common.MIB, "peak_cores": 1, "exit": 1})
+        self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": 9 * GIB, "peak_cores": 1, "exit": 0})
+        self.assertGreater(self.estimate().mem, 9 * GIB)  # one successful run: too few, the largest counts
 
     def test_mem_percentile_is_bounded(self):
         self.assertEqual(config.Config({}, 64 * GIB, 16).mem_percentile, 100)
         self.assertEqual(config.Config({"mem_percentile": 95}, 64 * GIB, 16).mem_percentile, 95)
-        for bad in (40, 101):
+        for bad in (40, 101, 95.5, True):
             with self.assertRaises(ValueError):
                 config.Config({"mem_percentile": bad}, 64 * GIB, 16)
 

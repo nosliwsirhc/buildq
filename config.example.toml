@@ -139,8 +139,9 @@ history_runs = 30
 history_days = 30
 history_keys = 2000
 mem_margin = 1.15
-# Plan a command with at least 20 measured runs, none of them killed for memory, at this
-# percentile of their peaks (the last 100 within history_days) instead of the largest: 95 lets go
+# Plan a command with at least 20 measured successful runs among its last 100 within history_days,
+# and no kill for memory within history_days, at this whole-number percentile of their peaks
+# instead of the largest: 95 lets go
 # of the rare big run, such as a full rebuild. Such a run goes past its plan: it is planned at its
 # lane's MemoryMax for the rest of that run (where that cap is enforced), and at least at its peak
 # if it is stopped and queued again. Until it is replanned it can take room other builds were
