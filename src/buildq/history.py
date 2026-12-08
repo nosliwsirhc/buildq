@@ -21,6 +21,7 @@ class Estimate:
 class History:
     KEEP = 100  # recent records per command
     PEAK_DAYS = 400  # each day's biggest run is kept this long, so a full rebuild isn't forgotten
+    PERCENTILE_MIN_RUNS = 20  # fewer measured runs than this: plan at the largest (mem_percentile)
 
     def __init__(self, path: str, max_keys: int = 2000):
         self.path = path
@@ -143,7 +144,9 @@ class History:
 
         Memory: the largest peak of its recent runs (the last history_runs within history_days),
         with a margin. It is never lowered below a seen peak, except down to an enforced MemoryMax,
-        which the build can't exceed anyway. A cold build counts at least as the lane default.
+        which the build can't exceed anyway. With mem_percentile under 100 and at least
+        PERCENTILE_MIN_RUNS measured runs, that percentile of their peaks instead. A cold build
+        counts at least as the lane default.
 
         Cores: a run that used nearly all the cores it was given ("saturated") could have used
         more, so the build wants half as many again; a run that left cores idle wants a little
@@ -166,6 +169,19 @@ class History:
             window = [r for r in self._retained(key) if r["t"] >= cutoff] or recent
             mem_window = [r for r in window if r.get("mem_measured", True) is not False] or window
             top = max(mem_window, key=lambda r: r["peak_mem"])
+            # With mem_percentile under 100, a command with enough measured runs is planned at that
+            # percentile of its recent runs' peaks instead (nearest rank). The sample is the last
+            # KEEP runs only: the days' biggest runs kept beyond them (full rebuilds, the rare big
+            # run a percentile means to let go of) are left out. A run that goes past its plan is
+            # planned at its lane's cap from then on, and memory that runs short anyway is given
+            # back (shed_memory).
+            sample = [r for r in self.by_key.get(key, ()) if r["t"] >= cutoff
+                      and r.get("mem_measured", True) is not False]
+            percentile = None
+            if cfg.mem_percentile < 100 and len(sample) >= self.PERCENTILE_MIN_RUNS:
+                ranked = sorted(sample, key=lambda r: r["peak_mem"])
+                top = ranked[max(1, math.ceil(cfg.mem_percentile / 100 * len(ranked))) - 1]
+                percentile = len(ranked)
             mem_cores = int(top.get("mem_cores") or top.get("granted") or lane.cores) or lane.cores
             peak = top["peak_mem"]
             if any(r.get("oom") for r in window):
@@ -184,7 +200,9 @@ class History:
                     wants.append(used * 1.2)
             want = max(wants)
             recent_ids = {id(r) for r in recent}
-            if id(top) in recent_ids:
+            if percentile:
+                source = f"{cfg.mem_percentile:g}th percentile of the last {percentile} runs"
+            elif id(top) in recent_ids:
                 source = f"largest of the last {len(recent)} run{'s' if len(recent) > 1 else ''}"
             else:
                 days = int(cfg.history_days) if float(cfg.history_days).is_integer() else cfg.history_days

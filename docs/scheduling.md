@@ -108,6 +108,13 @@ cores than its peak was measured with, a build is planned at proportionally more
 `MemoryMax`, and the cores it starts with are cut to what memory allows: a full build compiles many
 crates at once.
 
+`mem_percentile` below 100 (say 95) plans a command with at least 20 measured runs at that
+percentile of its last 100 runs' peaks within `history_days` instead of the largest, with the same
+margin; days' biggest runs older than those 100 are left out of that sample. It holds less room for the rare big run (a
+full rebuild): such a run goes past its plan, is planned at its lane's `MemoryMax` from then on, and
+`shed_memory` gives memory back if the machine runs short anyway. A run killed for memory still
+raises the plan as before. The status shows it as "95th percentile of the last N runs".
+
 `scale_mem_with_cores = "never"` turns that scaling off. On the maintainer's workstation, a warm
 build's peak rarely grew with its cores, and far less than in proportion when it did: a median of
 x1.0, and a few commands x1.2 to x1.6 at 4 to 8 times the cores. A replay of the heavy lane's

@@ -44,6 +44,7 @@ DEFAULTS = {
     "history_days": 30,
     "history_keys": 2000,
     "mem_margin": 1.15,
+    "mem_percentile": 100,
     "max_log": "64M",
     "slice": "buildq.slice",
     "slice_guard": True,
@@ -226,6 +227,7 @@ class Config:
         self.history_days = common.number(d["history_days"], "history_days", 1, 3650)
         self.history_keys = common.number(d["history_keys"], "history_keys", 10, 1_000_000, integer=True)
         self.mem_margin = common.number(d["mem_margin"], "mem_margin", 1, 10)
+        self.mem_percentile = common.number(d["mem_percentile"], "mem_percentile", 50, 100)
         self.max_log = common.parse_size(d["max_log"])
         self.slice = str(d["slice"])
         if not re.fullmatch(r"[A-Za-z0-9_.\-]+\.slice", self.slice):

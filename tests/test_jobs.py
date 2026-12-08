@@ -741,6 +741,36 @@ class Estimates(DaemonCase):
             self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": GIB, "peak_cores": 1})
         self.assertGreater(self.estimate().mem, 18 * GIB)
 
+    def test_a_percentile_lets_go_of_a_rare_big_run(self):
+        self.daemon.cfg.mem_percentile = 95
+        self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": 18 * GIB, "peak_cores": 8})
+        for _ in range(20):
+            self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": GIB, "peak_cores": 1})
+        e = self.estimate()
+        self.assertEqual(e.mem, int(GIB * 1.15) + 256 * common.MIB)
+        self.assertEqual(e.source, "95th percentile of the last 21 runs")
+
+    def test_a_percentile_needs_enough_runs(self):
+        self.daemon.cfg.mem_percentile = 95
+        self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": 18 * GIB, "peak_cores": 8})
+        for _ in range(18):  # nineteen runs in all: too few, so the largest counts
+            self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": GIB, "peak_cores": 1})
+        self.assertGreater(self.estimate().mem, 18 * GIB)
+
+    def test_a_percentile_still_learns_from_a_kill_for_memory(self):
+        self.daemon.cfg.mem_percentile = 95
+        for _ in range(29):
+            self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": GIB, "peak_cores": 1})
+        self.daemon.history.add({"key": "k", "t": self.now, "peak_mem": GIB, "peak_cores": 1, "oom": True})
+        self.assertGreaterEqual(self.estimate().mem, 20 * GIB)  # the heavy lane's default at least
+
+    def test_mem_percentile_is_bounded(self):
+        self.assertEqual(config.Config({}, 64 * GIB, 16).mem_percentile, 100)
+        self.assertEqual(config.Config({"mem_percentile": 95}, 64 * GIB, 16).mem_percentile, 95)
+        for bad in (40, 101):
+            with self.assertRaises(ValueError):
+                config.Config({"mem_percentile": bad}, 64 * GIB, 16)
+
     def test_old_runs_are_forgotten(self):
         self.daemon.history.add({"key": "k", "t": self.now - 40 * 86400, "peak_mem": 18 * GIB, "peak_cores": 8})
         self.assertEqual(self.estimate().mem, 20 * GIB)  # back to the lane default
