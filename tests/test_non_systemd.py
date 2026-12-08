@@ -29,15 +29,7 @@ for p in (TESTS_DIR, SRC):
 
 from buildq import client, common, config, daemon, machine, metrics, runners, scheduler, supervisor, ticket, top  # noqa: E402
 from buildq.common import GIB, MIB  # noqa: E402
-from helpers import BUILDQ, BUILDQD, DaemonCase, FakeMachine, FakeRunner  # noqa: E402
-
-
-def clean_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items()
-            if not k.startswith("BUILDQ_") and k not in (
-                "MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS", "MAKELEVEL",
-                "CI", "GITHUB_ACTIONS", "INVOCATION_ID", "T3CODE_THREAD_ID",
-            )}
+from helpers import BUILDQ, BUILDQD, DaemonCase, FakeMachine, FakeRunner, clean_env  # noqa: E402
 
 
 def read_text(path: str) -> str:

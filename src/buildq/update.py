@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import ssl
 import subprocess
@@ -236,16 +237,15 @@ def _detect_existing_skill() -> bool:
         return False
 
 
-def _running_prefix() -> str | None:
-    """The prefix this buildq was installed into, or None when it runs from a source checkout.
+def _running_libdir() -> str | None:
+    """The `<prefix>/lib/buildq` folder this buildq runs from, resolved, or None outside an install.
 
-    install.sh puts each release in `<prefix>/lib/buildq/<release>/buildq/`."""
-    release = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-    libdir = os.path.dirname(release)
-    lib = os.path.dirname(libdir)
-    if os.path.basename(libdir) != "buildq" or os.path.basename(lib) != "lib":
+    install.sh puts each release in `<prefix>/lib/buildq/v-XXXXXX/buildq/`; a source checkout has
+    no `v-` release folder."""
+    release = common.package_root()
+    if not os.path.basename(release).startswith("v-"):
         return None
-    return os.path.dirname(lib)
+    return os.path.dirname(release)
 
 
 def install_prefix(meta: dict) -> str:
@@ -253,23 +253,27 @@ def install_prefix(meta: dict) -> str:
 
     install.json can be wrong (buildq#99: a test run inside a queued job wrote its temporary prefix
     there, and an update then moved the live daemon and shims into that folder), so refuse a recorded
-    prefix that no longer exists or that isn't where this buildq is installed."""
+    prefix that isn't an existing absolute folder, or that isn't where this buildq is installed. The
+    check compares the resolved `lib/buildq` folders, so a linked home, prefix or `lib` still matches."""
+    libdir = _running_libdir()
     recorded = meta.get("prefix")
-    running = _running_prefix()
-    if recorded:
-        recorded = str(recorded)
-        if running and os.path.realpath(recorded) != os.path.realpath(running):
-            raise UpdateError(
-                f"install.json records the prefix {recorded}, but this buildq is installed in {running}; "
-                f"not installing there. Re-run install.sh (PREFIX={running}) to correct the record."
-            )
-        if not os.path.isdir(recorded):
-            raise UpdateError(
-                f"install.json records the prefix {recorded}, which doesn't exist; not installing there. "
-                "Re-run install.sh to correct the record."
-            )
-        return recorded
-    return running or os.path.join(os.path.expanduser("~"), ".local")
+    if not recorded:
+        if libdir:
+            return os.path.dirname(os.path.dirname(libdir))
+        return os.path.join(os.path.expanduser("~"), ".local")
+    recorded = str(recorded)
+    if not os.path.isabs(recorded) or not os.path.isdir(recorded):
+        raise UpdateError(
+            f"install.json records the prefix {recorded!r}, which isn't an existing absolute folder; "
+            "not installing there. Re-run install.sh to correct the record."
+        )
+    if libdir and os.path.realpath(os.path.join(recorded, "lib", "buildq")) != libdir:
+        running = shlex.quote(os.path.dirname(os.path.dirname(libdir)))
+        raise UpdateError(
+            f"install.json records the prefix {recorded!r}, but this buildq runs from {libdir}; "
+            f"not installing there. Re-run install.sh (PREFIX={running}) to correct the record."
+        )
+    return recorded
 
 
 def _run_installer(source_dir: str, meta: dict, *, commit: str | None, repo: str, branch: str,
@@ -569,8 +573,7 @@ def cmd_update(args) -> int:
     repo = getattr(args, "repo", None) or meta.get("repo") or DEFAULT_REPO
     branch = getattr(args, "branch", None) or meta.get("branch") or DEFAULT_BRANCH
     source_dir = meta.get("source_dir")
-    # exists, not isdir: in a git worktree `.git` is a file.
-    has_git_dir = bool(source_dir and os.path.exists(os.path.join(str(source_dir), ".git")))
+    has_git_dir = bool(source_dir and os.path.isdir(os.path.join(str(source_dir), ".git")))
 
     if getattr(args, "status", False):
         res = {

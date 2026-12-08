@@ -1296,7 +1296,7 @@ _meta_commit=${BUILDQ_INSTALL_COMMIT:-}
 _meta_source_dir=""
 _meta_repo=${BUILDQ_INSTALL_REPO:-}
 _meta_branch=${BUILDQ_INSTALL_BRANCH:-main}
-if [ -e "$src/.git" ] && command -v git >/dev/null 2>&1; then
+if [ -d "$src/.git" ] && command -v git >/dev/null 2>&1; then
   _meta_source_dir=$(normpath "$src")
   if [ -z "$_meta_commit" ]; then
     _meta_commit=$(git -C "$src" rev-parse HEAD 2>/dev/null || true)
@@ -1318,7 +1318,7 @@ for pat in (
 EOF
 )
   fi
-elif [ -n "${BUILDQ_PRESERVE_SOURCE_DIR:-}" ] && [ -e "${BUILDQ_PRESERVE_SOURCE_DIR}/.git" ]; then
+elif [ -n "${BUILDQ_PRESERVE_SOURCE_DIR:-}" ] && [ -d "${BUILDQ_PRESERVE_SOURCE_DIR}/.git" ]; then
   _meta_source_dir=$(normpath "$BUILDQ_PRESERVE_SOURCE_DIR")
 fi
 _meta_shims=no

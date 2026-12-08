@@ -18,6 +18,9 @@ import time
 import unittest
 
 sys.dont_write_bytecode = True
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from helpers import clean_env  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILDQD = os.path.join(ROOT, "bin", "buildqd")
 BUILDQ = os.path.join(ROOT, "bin", "buildq")
@@ -53,16 +56,6 @@ waits_for_cpu = false
 match = "^echo-fast "
 lane = "fast"
 """
-
-
-def clean_env():
-    return {k: v for k, v in os.environ.items()
-            if not k.startswith("BUILDQ_") and k not in ("MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS", "MAKELEVEL",
-                                                         "CI", "GITHUB_ACTIONS", "INVOCATION_ID",
-                                                         # (or the suite's own agent session would stand
-                                                         # for a test's: the daemon looks its thread up)
-                                                         "T3CODE_THREAD_ID",
-                                                         "CARGO_ALIAS_FMT")}  # (an alias of the caller's)
 
 
 class Daemon:
