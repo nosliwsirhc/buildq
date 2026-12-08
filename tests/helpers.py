@@ -21,6 +21,20 @@ BUILDQ = os.path.join(ROOT, "bin", "buildq")
 common.log = lambda message, level=None: None  # keep test output readable
 
 
+def clean_env() -> dict[str, str]:
+    """The caller's environment without what ties a test to the live machine: BUILDQ_* (a queued
+    job's supervisor sets BUILDQ_STATE_DIR, which once sent a test's install record to the live
+    install, buildq#99), make's job-server settings, CI markers, and the agent session's thread."""
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith("BUILDQ_") and k not in (
+                "MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS", "MAKELEVEL",
+                "CI", "GITHUB_ACTIONS", "INVOCATION_ID",
+                # (or the suite's own agent session would stand for a test's: the daemon looks its thread up)
+                "T3CODE_THREAD_ID",
+                "CARGO_ALIAS_FMT",  # (an alias of the caller's)
+            )}
+
+
 class FakeMachine:
     def __init__(self, ncpu=32, mem_total=128 * GIB, mem_available=100 * GIB, busy=0.0):
         self.ncpu = ncpu

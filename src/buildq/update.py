@@ -236,13 +236,56 @@ def _detect_existing_skill() -> bool:
         return False
 
 
+def _running_libdir() -> str | None:
+    """The `<prefix>/lib/buildq` folder this buildq runs from, resolved, or None outside an install.
+
+    install.sh puts each release in `<prefix>/lib/buildq/v-XXXXXX/buildq/`; a source checkout has
+    no `v-` release folder."""
+    release = common.package_root()
+    if not os.path.basename(release).startswith("v-"):
+        return None
+    return os.path.dirname(release)
+
+
+def install_prefix(meta: dict) -> str:
+    """Where an update installs: the recorded prefix, checked against the install that is running.
+
+    install.json can be wrong (buildq#99: a test run inside a queued job wrote its temporary prefix
+    there, and an update then moved the live daemon and shims into that folder), so refuse a recorded
+    prefix that isn't an existing absolute folder, or that isn't where this buildq is installed. The
+    check compares the resolved `lib/buildq` folders, so a linked home, prefix or `lib` still matches."""
+    libdir = _running_libdir()
+    recorded = meta.get("prefix")
+    if not recorded:
+        # Don't guess from the resolved folder: with a linked `lib` its grandparent isn't the prefix.
+        default = os.path.join(os.path.expanduser("~"), ".local")
+        if libdir is None or os.path.realpath(os.path.join(default, "lib", "buildq")) == libdir:
+            return default
+        raise UpdateError(
+            f"install.json records no prefix, and this buildq (running from {libdir}) isn't installed in "
+            f"{default}; not guessing one. Re-run install.sh with the PREFIX you installed it with."
+        )
+    recorded = str(recorded)
+    if not os.path.isabs(recorded) or not os.path.isdir(recorded):
+        raise UpdateError(
+            f"install.json records the prefix {recorded!r}, which isn't an existing absolute folder; "
+            "not installing there. Re-run install.sh to correct the record."
+        )
+    if libdir and os.path.realpath(os.path.join(recorded, "lib", "buildq")) != libdir:
+        raise UpdateError(
+            f"install.json records the prefix {recorded!r}, but this buildq runs from {libdir}; "
+            "not installing there. Re-run install.sh with the PREFIX you installed it with."
+        )
+    return recorded
+
+
 def _run_installer(source_dir: str, meta: dict, *, commit: str | None, repo: str, branch: str,
                    preserve_source_dir: bool = False) -> None:
     installer = os.path.join(source_dir, "install.sh")
     if not os.path.isfile(installer):
         raise UpdateError(f"installer not found at {installer}")
 
-    prefix = meta.get("prefix") or os.path.join(os.path.expanduser("~"), ".local")
+    prefix = install_prefix(meta)
     python = meta.get("python") or sys.executable
     cmd = ["/bin/sh", installer]
     if meta.get("shims") or _detect_existing_shims(prefix):
@@ -583,6 +626,8 @@ def cmd_update(args) -> int:
                 return 0
 
         try:
+            if not check_only:
+                install_prefix(meta)  # refuse a wrong recorded prefix before touching the checkout
             use_git = (source_pref == "git") or (source_pref == "auto" and has_git_dir)
             if use_git:
                 if not has_git_dir:

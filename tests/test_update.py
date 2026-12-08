@@ -17,8 +17,11 @@ from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from buildq import client, update  # noqa: E402
+from helpers import clean_env  # noqa: E402
 
 
 def _make_tarball(entries: dict[str, bytes | str | tuple[str, str]]) -> bytes:
@@ -121,12 +124,13 @@ class GitAndInstallerUpdateTest(unittest.TestCase):
         self._write_install_meta(commit=self.sha1, source_dir=self.checkout)
 
         self._env_patch = mock.patch.dict(os.environ, {
+            **clean_env(),  # no BUILDQ_STATE_DIR pointing at the live install (buildq#99)
             "HOME": self.home,
             "XDG_STATE_HOME": os.path.join(self.home, ".local", "state"),
             "XDG_CONFIG_HOME": self.config,
             "XDG_DATA_HOME": self.data,
             "INSTALL_LOG": self.install_log,
-        })
+        }, clear=True)  # puts the caller's environment back on stop
         self._env_patch.start()
 
     def tearDown(self):
@@ -280,6 +284,33 @@ class GitAndInstallerUpdateTest(unittest.TestCase):
             self.assertEqual(data["latest"], new_sha)
             self.assertEqual(update.load_install_meta()["commit"], new_sha)
 
+    def test_state_stays_in_the_test_home(self):
+        self.assertEqual(update.install_meta_path(), os.path.join(self.state, "install.json"))
+
+    def test_update_refuses_a_recorded_prefix_that_is_not_the_running_install(self):
+        self._push_upstream_commit("v2-prefix")
+        elsewhere = os.path.realpath(os.path.join(self.base, "elsewhere", ".local", "lib", "buildq"))
+        with mock.patch.object(update, "_running_libdir", return_value=elsewhere):
+            rc, _, err = self._run_update()
+        self.assertEqual(rc, 1)
+        self.assertIn("but this buildq runs from", err)
+        # Refused before anything moved: the checkout wasn't fast-forwarded and nothing was installed.
+        self.assertEqual(self._git(self.checkout, "rev-parse", "HEAD").strip(), self.sha1)
+        self.assertFalse(os.path.exists(self.install_log))
+
+    def test_update_refuses_a_recorded_prefix_that_no_longer_exists(self):
+        self._push_upstream_commit("v2-gone")
+        with open(os.path.join(self.state, "install.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+        meta["prefix"] = os.path.join(self.base, "gone", ".local")
+        with open(os.path.join(self.state, "install.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f)
+        with mock.patch.object(update, "_running_libdir", return_value=None):
+            rc, _, err = self._run_update()
+        self.assertEqual(rc, 1)
+        self.assertIn("isn't an existing absolute folder", err)
+        self.assertEqual(self._git(self.checkout, "rev-parse", "HEAD").strip(), self.sha1)
+
     def test_status_json(self):
         rc, out, _ = self._run_update("--status", "--json")
         self.assertEqual(rc, 0)
@@ -289,6 +320,53 @@ class GitAndInstallerUpdateTest(unittest.TestCase):
         self.assertEqual(data["source_dir"], self.checkout)
 
 
+class InstallPrefixTest(unittest.TestCase):
+    def test_running_libdir_needs_an_installed_release(self):
+        libdir = os.path.join(os.sep, "p", ".local", "lib", "buildq")
+        with mock.patch.object(update.common, "package_root", return_value=os.path.join(libdir, "v-abc123")):
+            self.assertEqual(update._running_libdir(), libdir)
+        # A source checkout, even one that sits in a folder called lib/buildq, is not an install.
+        with mock.patch.object(update.common, "package_root", return_value=os.path.join(libdir, "src")):
+            self.assertIsNone(update._running_libdir())
+
+    def test_install_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = os.path.realpath(tmp)
+            here, there = os.path.join(tmp, "here"), os.path.join(tmp, "there")
+            os.makedirs(here)
+            os.makedirs(there)
+            here_lib = os.path.join(here, "lib", "buildq")
+            with mock.patch.object(update, "_running_libdir", return_value=here_lib):
+                self.assertEqual(update.install_prefix({"prefix": here}), here)
+                with self.assertRaises(update.UpdateError):
+                    update.install_prefix({"prefix": there})
+                # No record: ~/.local only when that is where this buildq runs; otherwise no guessing.
+                with mock.patch.dict(os.environ, {"HOME": tmp}), self.assertRaises(update.UpdateError):
+                    update.install_prefix({})
+            home_lib = os.path.join(tmp, ".local", "lib", "buildq")
+            with mock.patch.object(update, "_running_libdir", return_value=home_lib), \
+                    mock.patch.dict(os.environ, {"HOME": tmp}):
+                self.assertEqual(update.install_prefix({}), os.path.join(tmp, ".local"))
+            with mock.patch.object(update, "_running_libdir", return_value=None):
+                self.assertEqual(update.install_prefix({"prefix": there}), there)
+                for bad in (os.path.join(tmp, "gone"), "relative/.local", "."):
+                    with self.assertRaises(update.UpdateError):
+                        update.install_prefix({"prefix": bad})
+                with mock.patch.dict(os.environ, {"HOME": tmp}):
+                    self.assertEqual(update.install_prefix({}), os.path.join(tmp, ".local"))
+
+    def test_install_prefix_matches_through_a_linked_lib_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = os.path.realpath(tmp)
+            prefix, data = os.path.join(tmp, "home", ".local"), os.path.join(tmp, "data-lib")
+            os.makedirs(prefix)
+            os.makedirs(os.path.join(data, "buildq"))
+            os.symlink(data, os.path.join(prefix, "lib"))  # ~/.local/lib -> /data-lib
+            running = os.path.join(data, "buildq")  # what realpath(__file__) sees
+            with mock.patch.object(update, "_running_libdir", return_value=running):
+                self.assertEqual(update.install_prefix({"prefix": prefix}), prefix)
+
+
 class RealInstallMetadataTest(unittest.TestCase):
     def test_install_sh_writes_and_uninstall_removes_install_json(self):
         with tempfile.TemporaryDirectory(prefix="buildq-inst-meta-") as tmp:
@@ -296,10 +374,15 @@ class RealInstallMetadataTest(unittest.TestCase):
             prefix = os.path.join(home, ".local")
             state = os.path.join(home, ".local", "state", "buildq")
             os.makedirs(home, exist_ok=True)
-            env = os.environ.copy()
+            # As inside a queued job, whose supervisor points BUILDQ_STATE_DIR at the live state
+            # folder: the test must leave it alone (buildq#99).
+            live = os.path.join(tmp, "live-state")
+            with mock.patch.dict(os.environ, {"BUILDQ_STATE_DIR": live}):
+                env = clean_env()
             env.update({
                 "HOME": home,
                 "PREFIX": prefix,
+                "CARGO_HOME": os.path.join(home, ".cargo"),  # uninstall edits its config.toml
                 "XDG_STATE_HOME": os.path.join(home, ".local", "state"),
                 "XDG_CONFIG_HOME": os.path.join(home, ".config"),
                 "XDG_DATA_HOME": os.path.join(home, ".local", "share"),
@@ -316,9 +399,13 @@ class RealInstallMetadataTest(unittest.TestCase):
             with open(meta_path, encoding="utf-8") as f:
                 meta = json.load(f)
             self.assertEqual(meta["prefix"], os.path.realpath(prefix))
-            self.assertEqual(meta["source_dir"], os.path.realpath(ROOT))
-            self.assertTrue(meta["commit"])
+            if os.path.isdir(os.path.join(ROOT, ".git")):
+                self.assertEqual(meta["source_dir"], os.path.realpath(ROOT))
+                self.assertTrue(meta["commit"])
+            else:  # a git worktree (`.git` is a file) or an archive isn't recorded as the update source
+                self.assertIsNone(meta["source_dir"])
             self.assertEqual(meta["branch"], "main")
+            self.assertFalse(os.path.exists(live))
 
             res2 = subprocess.run(
                 ["/bin/sh", os.path.join(ROOT, "install.sh"), "--uninstall"],
@@ -326,6 +413,7 @@ class RealInstallMetadataTest(unittest.TestCase):
             )
             self.assertEqual(res2.returncode, 0, msg=res2.stdout + res2.stderr)
             self.assertFalse(os.path.exists(meta_path))
+            self.assertFalse(os.path.exists(live))
 
 
 if __name__ == "__main__":

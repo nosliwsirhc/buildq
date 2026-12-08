@@ -37,6 +37,9 @@ your prefix, Python interpreter, shims, and skill links).
   there (refusing if the tree is dirty, diverged, or on another branch). Otherwise (or with
   `--source github`), it fetches the latest commit tarball from GitHub over HTTPS into a temporary
   directory and installs from there.
+- **Where it installs:** the prefix recorded in `install.json`. It refuses, and installs nothing,
+  when that folder no longer exists or isn't where the running `buildq` is installed. Re-run
+  `install.sh` to correct the record.
 - **Flags:** `--check` checks without installing, `--when-idle` skips if builds are currently
   running, `--force` reinstalls even when already on the latest commit, and `--json` emits
   machine-readable output.
