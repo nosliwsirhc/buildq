@@ -976,7 +976,8 @@ class SchedulerMixin:
         t.start_rule, t.ended_rule = self.cfg.scale_mem_with_cores, None
         t.start_base, t.start_base_cores, t.start_rigid = t.mem_base, t.mem_cores, t.rigid
         t.workspace_group = lane.workspace_group if lane.exclusive else ""
-        t.ran_in = t.workspace
+        if t.workspace_base and not lane.exclusive:  # its lane became shared since: no copies to choose from
+            t.workspace, t.slot = t.workspace_base, None
         t.group_lane = lane.name  # (the lane it really starts under: a reload may have removed t.lane)
         env_path = os.path.join(t.dir, "env.json")
         try:
@@ -1061,11 +1062,14 @@ class SchedulerMixin:
                 parallel[k] = commands.with_make_flags(rest, mine)
             if t.slots > 1 and lane.exclusive:
                 parallel["BUILDQ_SLOT"] = str(t.slot or 1)  # which copy of its workspace it has (offer_slot)
-                if t.workspace and t.workspace.startswith("target:"):
-                    # What it fills on disk is its copy's build folder, not the first copy's, for buildq top.
-                    copy_env = {**env, "CARGO_TARGET_DIR": t.workspace[len("target:"):]}
-                    t.write_dirs = commands.write_dirs_of(t.cwd, copy_env, t.argv)
-                    t.disk_paths = commands.disk_paths_of(t.cwd, copy_env, t.argv)
+            if t.workspace_base and t.workspace_base.startswith("target:") and t.workspace:
+                # What it fills on disk is its copy's build folder, not the first copy's, for buildq
+                # top: any copy's folder in its lists (however the build named it) becomes this one's.
+                copies = {commands.slot_workspace(t.workspace_base, k)[len("target:"):]
+                          for k in range(1, t.slots + 1)}
+                mine = t.workspace[len("target:"):]
+                t.write_dirs = list(dict.fromkeys(mine if d in copies else d for d in t.write_dirs))
+                t.disk_paths = list(dict.fromkeys(mine if d in copies else d for d in t.disk_paths))
             common.write_json(os.path.join(t.dir, "parallel.json"), parallel)
             t.nice = None
             if self.runner.name == "direct":
@@ -1076,6 +1080,7 @@ class SchedulerMixin:
             self.runner.prepare(t, self.cfg.slice)
             self.save(t)  # with its service's name, before it exists
             t.launcher, running = self.runner.launch(t, lane, self.cfg.slice)
+            t.ran_in = t.workspace  # (launched: the history shows this copy from now on)
         except OSError as e:
             self.finalize(t, now, None, error=f"couldn't start the build: {e}")
             return

@@ -318,6 +318,17 @@ class Admission(DaemonCase):
         self.assertEqual(recorded[third.id], base)  # it ran nowhere: its first copy
         self.assertTrue(all(row["repo"] == base for row in rows))  # one project, whichever copy
 
+    def test_a_copy_named_on_the_command_line_shows_too(self):
+        self.with_check_lane()
+        target = os.path.join(self.tmp.name, "cache", "qc")
+        argv = ("env", f"CARGO_TARGET_DIR={target}", "bash", "check.sh")  # (inline, not in the environment)
+        with mock.patch.dict(os.environ, {"HOME": self.tmp.name}):
+            first = self.submit(argv, lane="check", cwd=self.workdir(), slots=2)
+            second = self.submit(argv, lane="check", cwd=self.workdir(), slots=2)
+        self.assertEqual(self.states(first, second), ["running", "running"])
+        self.assertIn(os.path.realpath(target) + "-2", second.write_dirs)
+        self.assertNotIn(os.path.realpath(target), second.write_dirs)
+
     def test_two_in_one_group_queued_in_the_same_pass_start_one_at_a_time(self):
         self.with_check_lane()
         self.daemon.cfg.max_jobs = 0  # hold both in the queue

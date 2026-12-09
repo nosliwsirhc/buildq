@@ -1072,6 +1072,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
                 self.close_jobserver(t, remove=True)
                 self.drop_queries(t)  # (this attempt is over)
                 t.state, t.started, t.unit, t.cg, t.exec_argv, t.granted, t.elastic = "queued", None, None, None, None, 0, False
+                t.ran_in = None  # (it ran in no copy)
                 self.save(t)
                 common.log(f"requeued {t.id}: it hadn't started when the daemon stopped")
             else:
@@ -1441,6 +1442,8 @@ class Daemon(GitHubMixin, SchedulerMixin):
                 self.submissions[str(other)] = t.id
             if t.state in FINISHED:
                 continue
+            if t.state in ("starting", "running") and t.ran_in is None:
+                t.ran_in = t.workspace  # saved before buildq kept it: the copy it runs in
             if t.state in ("starting", "running") and t.group_lane is None:
                 # Saved before groups were recorded: it started in this lane, under this lane's group
                 # (or, the lane being gone, the lane's own name, which is what the old daemon held).
