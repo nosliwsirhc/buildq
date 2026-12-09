@@ -280,8 +280,15 @@ class Admission(DaemonCase):
             _, error = self.daemon.submit({"argv": ["bash", "x.sh"], "cwd": self.workdir(), "lane": "check",
                                            "env": {}, "slots": bad}, self.now)
             self.assertIn("slots", error or "")
+        _, error = self.daemon.submit({"argv": ["pnpm", "build"], "cwd": self.workdir(), "lane": "web",
+                                       "env": {}, "slots": 2}, self.now)
+        self.assertIn("one build per workspace", error or "")  # web isn't exclusive: nothing to choose between
         target = os.path.join(self.tmp.name, "cache", "qc")
         first, second = self.slotted(target), self.slotted(target)
+        inherited = self.submit(("bash", "check.sh"), lane="check", cwd=self.workdir(), env={"BUILDQ_SLOT": "2"})
+        self.assertIsNone(self.slot_given(inherited))
+        with open(os.path.join(inherited.dir, "env.json")) as f:
+            self.assertNotIn("BUILDQ_SLOT", json.load(f))  # a caller's own isn't passed on
         again = daemon.Daemon(self.config_path, self.state, machine=self.machine, runner=self.runner,
                               queries=common.InlineExecutor())
         self.addCleanup(lambda: (again.stop_memory_watch(), [again.close_jobserver(x) for x in again.tickets.values()]))
