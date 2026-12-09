@@ -18,7 +18,7 @@ import threading
 import time
 from concurrent.futures import Future
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 KIB, MIB, GIB = 1 << 10, 1 << 20, 1 << 30
 UID = os.getuid()
 FINISHED = ("succeeded", "failed", "cancelled", "lost")
