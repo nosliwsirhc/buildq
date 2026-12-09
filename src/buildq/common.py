@@ -409,6 +409,11 @@ def write_json(path: str, data) -> None:
         raise
 
 
+def thread_id(value) -> str | None:
+    """Normalize an agent thread identifier (for example T3CODE_THREAD_ID), or return None."""
+    return value.strip()[:200] or None if isinstance(value, str) else None
+
+
 def read_json(path: str):
     try:
         with open(path) as f:

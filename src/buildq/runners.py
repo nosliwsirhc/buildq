@@ -75,9 +75,6 @@ class Jobserver:
 
 
 def _pid_max() -> int:
-    if sys.platform == "darwin":
-        from . import _darwin
-        return max(1024, _darwin.pid_max())
     try:
         with open("/proc/sys/kernel/pid_max") as f:
             return max(1024, int(f.read().strip()))

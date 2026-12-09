@@ -809,7 +809,6 @@ class MemoryWatch(DaemonCase):
             f.write("low 0\nhigh 5\nmax 0\noom 0\noom_kill 0\n")
         self.assertEqual(machine.cgroup_memory_waits(path), (12.5, 3.0, 5))
 
-    @unittest.skipUnless(sys.platform == "linux", "cgroup v2 memory walk; process names come from /proc")
     def test_the_biggest_cgroups_are_found_where_the_memory_is(self):
         root = os.path.join(self.tmp.name, "cg")
         mib = common.MIB
@@ -825,8 +824,11 @@ class MemoryWatch(DaemonCase):
         with open(os.path.join(root, "a.slice/x.service/memory.swap.current"), "w") as f:
             f.write(str(GIB))
         found, complete = machine.biggest_cgroups(root)
-        with open("/proc/self/comm") as f:
-            me = f.read().strip()
+        if sys.platform == "linux":
+            with open("/proc/self/comm") as f:
+                me = f.read().strip()
+        else:
+            me = ""
         self.assertTrue(complete)
         self.assertEqual(found, [(6 * GIB, GIB, "a.slice/x.service", me),
                                  (3584 * mib, 0, "b.slice", me),  # its process, found below it

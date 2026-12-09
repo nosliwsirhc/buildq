@@ -263,7 +263,7 @@ class Ticket:
             if k in rec:
                 setattr(t, k, rec[k])
         t.take_waits(0, 0, 0)  # numbers only, whatever the file said
-        t.thread_id = t.thread_id.strip()[:200] or None if isinstance(t.thread_id, str) else None
+        t.thread_id = common.thread_id(t.thread_id)
         if "start_rigid" not in rec and (t.started or t.start_rule):  # (saved by an older daemon: #63)
             t.start_rigid = bool(t.rigid)
         for name in ("peak_swap", "tail_used", "start_plan", "start_cores", "started_max_cores", "breaches",

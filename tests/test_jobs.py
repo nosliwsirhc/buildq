@@ -607,10 +607,11 @@ class Turns(DaemonCase):
         c = self.submit(argv=["echo", "c"], cwd="/r3")
         self.assertEqual([x.id for x in self.daemon.queue(self.now)], [a.id, b.id, c.id])
 
-        # Move c before b when all share priority 0 -> [a, c, b]
-        ok, err, _ = self.daemon.reprioritize(c, self.now, before=b)
+        # Move c before b when all share priority 0 -> [a, c, b], noting sibling shift
+        ok, err, shift_info = self.daemon.reprioritize(c, self.now, before=b)
         self.assertTrue(ok, err)
         self.assertEqual([x.id for x in self.daemon.queue(self.now)], [a.id, c.id, b.id])
+        self.assertIn("raised 1 queued build", shift_info or "")
 
         # Move b to front -> [b, a, c]; repeating is a no-op
         ok, err, _ = self.daemon.reprioritize(b, self.now, front=True)
@@ -647,6 +648,54 @@ class Turns(DaemonCase):
         # Persisted on disk
         with open(os.path.join(c.dir, "ticket.json")) as f:
             self.assertEqual(json.load(f)["priority"], 500)
+
+        # Unreachable cross-lane slot reports priority limit instead of silently succeeding
+        high_lane = config.Lane("high", {"cores": 4, "priority": 200}, self.machine.mem_total, self.machine.ncpu)
+        self.daemon.cfg.lanes["high"] = high_lane
+        h1 = self.submit(argv=["echo", "h1"], cwd="/r4", lane="high")
+        h2 = self.submit(argv=["echo", "h2"], cwd="/r5", lane="high")
+        h1.priority = 900
+        h2.priority = 850
+        ok, err, clamp_info = self.daemon.reprioritize(b, self.now, before=h2)
+        self.assertTrue(ok, err)
+        self.assertIn("limit", clamp_info or "")
+
+    def test_launchd_handoff_respects_daemon_ownership(self):
+        target = "gui/501/io.buildq.daemon"
+        plist = "/Users/test/Library/LaunchAgents/io.buildq.daemon.plist"
+        not_loaded = subprocess.CompletedProcess(["launchctl"], 113, "", "Could not find service")
+        ok_proc = subprocess.CompletedProcess(["launchctl"], 0, "", "")
+
+        # Unloaded plist falls through to local stop instead of timing out on a hand-started daemon.
+        with mock.patch.object(client, "_launchctl", return_value=not_loaded) as lc, \
+                mock.patch.object(client, "_live_daemon_target", return_value=(42, 100, "pid")):
+            self.assertIsNone(client._daemon_via_launchd("stop", target, plist, "/s", "/s/sock", "/s/pid"))
+            lc.assert_called_once_with("print", target)
+
+        # Unloaded start stops a running non-launchd daemon before bootstrapping launchd.
+        calls = []
+
+        def fake_launchctl(*args):
+            calls.append(("launchctl", args))
+            return not_loaded if args[0] == "print" else ok_proc
+
+        def fake_stop(*_args):
+            calls.append(("stop_local",))
+            return 0
+
+        targets = iter([(42, 100, "pid"), None, (99, 200, "pid")])
+        with mock.patch.object(client, "_launchctl", side_effect=fake_launchctl), \
+                mock.patch.object(client, "_daemon_stop_local", side_effect=fake_stop), \
+                mock.patch.object(client, "_live_daemon_target", side_effect=lambda *_: next(targets)), \
+                mock.patch.object(client, "request", return_value={"type": "pong", "version": "0.3.0", "runner": "direct"}), \
+                redirect_stdout(io.StringIO()):
+            rc = client._daemon_via_launchd("start", target, plist, "/s", "/s/sock", "/s/pid")
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [
+            ("launchctl", ("print", target)),
+            ("stop_local",),
+            ("launchctl", ("bootstrap", "gui/501", plist)),
+        ])
 
     def test_a_signalled_or_timed_out_build_teaches_nothing(self):
         killed = self.submit()

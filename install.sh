@@ -987,6 +987,10 @@ if [ "$do_uninstall" = yes ]; then
   rm -f "$unitdir/buildq.slice.d/40-buildq-oomd.conf" "$unitdir/buildq.slice.d/60-buildq-oomd.conf" \
         "$unitdir/buildq.slice.d/50-buildq-memory.conf"
   have_systemd && systemctl --user daemon-reload
+  _launch_plist="$HOME/Library/LaunchAgents/io.buildq.daemon.plist"
+  if [ "$(uname -s 2>/dev/null)" = Darwin ] && [ -e "$_launch_plist" ]; then
+    say "note: kept LaunchAgent $_launch_plist; remove it so launchd stops referencing the deleted buildqd."
+  fi
   say "removed. Kept $confdir and ${XDG_STATE_HOME:-$HOME/.local/state}/buildq; delete them by hand if you like."
   exit 0
 fi

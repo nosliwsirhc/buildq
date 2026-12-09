@@ -1926,18 +1926,34 @@ def _launchctl(*args: str) -> subprocess.CompletedProcess:
         return subprocess.CompletedProcess(["launchctl", *args], 1, "", str(e))
 
 
+_LAUNCHCTL_PID_RE = re.compile(r"^\s*pid\s*=\s*(\d+)\s*$", re.MULTILINE)
+
+
+def _launchctl_pid(output: str) -> int | None:
+    match = _LAUNCHCTL_PID_RE.search(output)
+    return int(match.group(1)) if match else None
+
+
 def _daemon_via_launchd(action: str, target: str, plist: str, sdir: str, sock: str, pid_file: str) -> int | None:
     """start/stop/restart through launchd, which owns a LaunchAgent's daemon (a daemon started beside
-    it would race it for the socket). None: the action isn't launchd's (reload, status, logs)."""
+    it would race it for the socket). None: fall through to local handling."""
+    if action not in ("start", "stop", "restart"):
+        return None
     domain = target.rsplit("/", 1)[0]
-    loaded = _launchctl("print", target).returncode == 0
+    info = _launchctl("print", target)
+    loaded = info.returncode == 0
+    launchd_pid = _launchctl_pid(info.stdout) if loaded else None
     before = _live_daemon_target(sock, pid_file)
+    owned_by_launchd = loaded and before is not None and launchd_pid == before[0]
     if action == "stop":
-        if loaded:
-            out = _launchctl("bootout", target)
-            if out.returncode != 0:
-                note(f"launchctl bootout {target} failed: {(out.stderr or out.stdout).strip()}")
-                return 1
+        if not loaded:
+            return None
+        out = _launchctl("bootout", target)
+        if out.returncode != 0:
+            note(f"launchctl bootout {target} failed: {(out.stderr or out.stdout).strip()}")
+            return 1
+        if before is not None and not owned_by_launchd:
+            return None
         deadline = time.monotonic() + 15.0
         while before is not None and machine.pid_is_buildqd(before[0], before[1]) and time.monotonic() < deadline:
             time.sleep(0.1)
@@ -1946,8 +1962,14 @@ def _daemon_via_launchd(action: str, target: str, plist: str, sdir: str, sock: s
             return 1
         print(f"buildqd stopped (LaunchAgent {LAUNCH_AGENT_LABEL} unloaded; `buildq daemon start` loads it again)")
         return 0
-    if action not in ("start", "restart"):
-        return None
+    if before is not None and not owned_by_launchd:
+        rc = _daemon_stop_local(sdir, sock, pid_file)
+        if rc != 0:
+            return rc
+        before = _live_daemon_target(sock, pid_file)
+        if before is not None:
+            note(f"buildqd (pid {before[0]}) is still running outside launchd; stop it first")
+            return 1
     if not loaded:
         out = _launchctl("bootstrap", domain, plist)
         if out.returncode != 0:

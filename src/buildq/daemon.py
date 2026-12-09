@@ -434,8 +434,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
             return None, f"bad option: {e}"
         t.attached = bool(msg.get("attach"))
         t.restartable = msg.get("restartable") is True
-        raw_thread = env.get(T3_THREAD_VAR)
-        t.thread_id = raw_thread.strip()[:200] or None if isinstance(raw_thread, str) else None
+        t.thread_id = common.thread_id(env.get(T3_THREAD_VAR))
         agent = None  # the agent session that dropped it off (#71)
         above = machine.agents_above(peer) if peer and not t.attached else []
         if above:
@@ -582,14 +581,14 @@ class Daemon(GitHubMixin, SchedulerMixin):
             return False, "specify exactly one of priority, front, before, or after", None
 
         def lane_prio(x: Ticket) -> int:
-            lane = self.cfg.lanes.get(x.lane)
-            return lane.priority if lane else 0
+            return self.weight(x) - x.priority
 
-        def set_weight(x: Ticket, target_weight: int, changed: dict[str, Ticket]) -> None:
+        def set_weight(x: Ticket, target_weight: int, changed: dict[str, Ticket]) -> int:
             clamped = max(-1000, min(1000, int(target_weight) - lane_prio(x)))
             if x.priority != clamped:
                 x.priority = clamped
                 changed[x.id] = x
+            return self.weight(x)
 
         changed: dict[str, Ticket] = {}
         info: str | None = None
@@ -620,7 +619,8 @@ class Daemon(GitHubMixin, SchedulerMixin):
                         info = f"priority reached ceiling ({t.priority}); another queued build remains ahead"
             else:
                 ref = before if before is not None else after
-                assert ref is not None
+                if ref is None:
+                    return False, "specify before or after", None
                 if ref.id == t.id:
                     return False, "cannot position a ticket relative to itself", None
                 if ref.flock or ref.state != "queued":
@@ -639,26 +639,37 @@ class Daemon(GitHubMixin, SchedulerMixin):
                     if hi - lo >= 2:
                         set_weight(t, lo + 1, changed)
                     else:
-                        target_up = lo + 1
-                        delta_up = (target_up + 1) - hi
-                        t_up = target_up - lane_prio(t)
-                        if -1000 <= t_up <= 1000 and all(x.priority + delta_up <= 1000 for x in same[:idx]):
-                            for x in same[:idx]:
-                                x.priority += delta_up
-                                changed[x.id] = x
-                            set_weight(t, target_up, changed)
-                        else:
-                            target_down = hi - 1
-                            delta_down = lo - (target_down - 1)
-                            t_down = target_down - lane_prio(t)
-                            if -1000 <= t_down <= 1000 and all(x.priority - delta_down >= -1000 for x in same[idx:]):
-                                for x in same[idx:]:
-                                    x.priority -= delta_down
-                                    changed[x.id] = x
-                                set_weight(t, target_down, changed)
+                        def try_shift(direction: int) -> str | None:
+                            if direction > 0:
+                                target_w = lo + 1
+                                delta = (target_w + 1) - hi
+                                group = same[:idx]
                             else:
-                                set_weight(t, target_up, changed)
-                                info = "priority limit reached; exact slot could not be separated"
+                                target_w = hi - 1
+                                delta = (target_w - 1) - lo
+                                group = same[idx:]
+                            t_prio = target_w - lane_prio(t)
+                            if not (-1000 <= t_prio <= 1000):
+                                return None
+                            if not all(-1000 <= x.priority + delta <= 1000 for x in group):
+                                return None
+                            for x in group:
+                                x.priority += delta
+                                changed[x.id] = x
+                            set_weight(t, target_w, changed)
+                            verb = "raised" if delta > 0 else "lowered"
+                            noun = "build" if len(group) == 1 else "builds"
+                            return f"also {verb} {len(group)} queued {noun} by {abs(delta)}"
+
+                        up_has_ci = any(x.from_ci for x in same[:idx])
+                        down_has_ci = any(x.from_ci for x in same[idx:])
+                        order = (-1, 1) if (up_has_ci and not down_has_ci) else (1, -1)
+                        info = try_shift(order[0]) or try_shift(order[1])
+                        if info is None:
+                            set_weight(t, lo + 1, changed)
+                after_same = [x.id for x in self.queue(now) if self.priority_tier(x, now) == my_tier]
+                if after_same.index(t.id) != idx:
+                    info = f"priority reached limit ({t.priority}); exact slot relative to {ref.id[:8]} could not be reached"
         if changed:
             for item in changed.values():
                 self.save(item)
@@ -1880,8 +1891,8 @@ class Daemon(GitHubMixin, SchedulerMixin):
         conn = Conn(writer)
         sock = writer.get_extra_info("socket")
         cred = common.peer_cred(sock) if sock is not None else None
-        if cred is not None and cred[1] != UID:
-            writer.close()  # only this user's processes may use the queue
+        if sock is not None and (cred is None or cred[1] != UID):
+            writer.close()  # only this user's processes with verifiable credentials may use the queue
             return
         conn.peer_pid = cred[0] if cred else None
         try:

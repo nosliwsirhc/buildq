@@ -80,7 +80,8 @@ To start `buildqd` at login, edit and copy the LaunchAgent
 `launchctl`.
 
 Compared with Linux, macOS has no cgroups (so no kernel-enforced memory caps or freezer), no
-PSI (memory pressure comes from the kernel's pressure level; CPU pressure reads 0) and no child
+PSI (memory pressure comes from the kernel's pressure level; CPU pressure reads 0), no
+`flock_slots` adoption (which reads `/proc/locks`), and no child
 subreaper: a process that clears its environment, leaves the build's session and loses its parent
 before buildq sees it can outlive its build.
 

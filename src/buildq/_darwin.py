@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import errno
 import os
 import struct
 import threading
@@ -24,8 +25,6 @@ CTL_KERN = 1
 KERN_ARGMAX = 8
 KERN_PROCARGS2 = 49
 
-PROC_ALL_PIDS = 1
-PROC_UID_ONLY = 4
 PROC_PIDVNODEPATHINFO = 9
 PROC_PIDPATHINFO_MAXSIZE = 4096
 RUSAGE_INFO_V2 = 2
@@ -89,8 +88,6 @@ class MachTimebaseInfo(ctypes.Structure):
 
 _libc.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
 _libc.proc_pidinfo.restype = ctypes.c_int
-_libc.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
-_libc.proc_listpids.restype = ctypes.c_int
 _libc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
 _libc.proc_pidpath.restype = ctypes.c_int
 _libc.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
@@ -224,29 +221,8 @@ def boot_id() -> str | None:
     return sysctl_str("kern.bootsessionuuid") or None
 
 
-def pid_max() -> int:
-    return sysctl_int("kern.maxproc") or 99998
-
-
 # --------------------------------------------------------------------------------------------
 # Processes
-
-
-def list_pids(uid: int | None = None) -> list[int]:
-    """Pids of every process (or those whose effective uid is `uid`)."""
-    kind, arg = (PROC_ALL_PIDS, 0) if uid is None else (PROC_UID_ONLY, uid)
-    for _ in range(4):
-        need = _libc.proc_listpids(kind, arg, None, 0)
-        if need <= 0:
-            return []
-        n = need // 4 + 64
-        buf = (ctypes.c_int * n)()
-        got = _libc.proc_listpids(kind, arg, buf, ctypes.sizeof(buf))
-        if got <= 0:
-            return []
-        if got < ctypes.sizeof(buf):
-            return [p for p in buf[: got // 4] if p > 0]
-    return [p for p in buf if p > 0]
 
 
 # struct kinfo_proc (sys/sysctl.h), 648 bytes on arm64 and x86_64: the fields buildq reads. Unlike
@@ -269,28 +245,35 @@ def _parse_kinfo(raw: bytes, at: int = 0) -> tuple[int, int, str, int, int, int,
     return pid, sec * 1_000_000 + usec, state, ppid, pgid, uid, comm
 
 
-def _kinfo_sysctl(mib3: int, arg: int) -> bytes | None:
+def _kinfo_sysctl(mib3: int, arg: int, strict: bool = False) -> bytes | None:
     mib = (ctypes.c_int * 4)(CTL_KERN, KERN_PROC, mib3, arg)
+    last_err = 0
     for _ in range(4):
         size = ctypes.c_size_t(0)
+        ctypes.set_errno(0)
         if _libc.sysctl(mib, 4, None, ctypes.byref(size), None, 0) != 0:
-            return None
+            last_err = ctypes.get_errno()
+            break
         size.value += 32 * _KINFO_SIZE  # room for processes started in between
         buf = ctypes.create_string_buffer(size.value)
+        ctypes.set_errno(0)
         if _libc.sysctl(mib, 4, buf, ctypes.byref(size), None, 0) == 0:
             return buf.raw[: size.value]
-        if ctypes.get_errno() != 12:  # ENOMEM: it grew again; ask once more
-            return None
+        last_err = ctypes.get_errno()
+        if last_err != errno.ENOMEM:  # it grew again; ask once more
+            break
+    if strict and last_err not in (0, errno.ESRCH, errno.ENOENT, errno.EINVAL):
+        raise OSError(last_err, os.strerror(last_err))
     return None
 
 
-def kinfo(pid: int):
+def kinfo(pid: int, strict: bool = False):
     """(start, state letter, ppid, pgid, euid, comm) of a process, or None if no process has the pid."""
     try:
         pid = int(pid)
         if pid < 0:
             return None
-        raw = _kinfo_sysctl(KERN_PROC_PID, pid)
+        raw = _kinfo_sysctl(KERN_PROC_PID, pid, strict=strict)
     except (OverflowError, ValueError, TypeError, ctypes.ArgumentError):
         return None
     if not raw or len(raw) < _KINFO_SIZE:
@@ -327,9 +310,9 @@ def getsid(pid: int) -> int:
         return -1
 
 
-def proc_stat(pid: int):
+def proc_stat(pid: int, strict: bool = False):
     """(start, state letter, ppid) of a process, or None if it's gone."""
-    info = kinfo(pid)
+    info = kinfo(pid, strict=strict)
     return info[:3] if info is not None else None
 
 
@@ -423,17 +406,23 @@ def proc_environ(pid: int) -> list[bytes] | None:
     return got[1] if got else None
 
 
-def proc_path(pid: int) -> str | None:
+def proc_path(pid: int, strict: bool = False) -> str | None:
     buf = ctypes.create_string_buffer(PROC_PIDPATHINFO_MAXSIZE)
     try:
+        ctypes.set_errno(0)
         n = _libc.proc_pidpath(int(pid), buf, PROC_PIDPATHINFO_MAXSIZE)
     except (OverflowError, ValueError, TypeError, ctypes.ArgumentError):
         return None
-    return buf.raw[:n].decode(errors="replace") if n > 0 else None
+    if n <= 0:
+        err = ctypes.get_errno()
+        if strict and err not in (0, errno.ESRCH, errno.ENOENT, errno.EPERM, errno.EACCES, errno.EINVAL):
+            raise OSError(err, os.strerror(err))
+        return None
+    return buf.raw[:n].decode(errors="replace")
 
 
-def proc_comm(pid: int) -> str | None:
-    info = kinfo(pid)
+def proc_comm(pid: int, strict: bool = False) -> str | None:
+    info = kinfo(pid, strict=strict)
     return info[5] if info is not None else None
 
 

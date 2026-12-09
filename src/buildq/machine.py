@@ -415,7 +415,7 @@ def proc_stat(pid, strict: bool = False):
     of its stat line, or None if it's gone. With `strict`, a read that fails for another reason
     than the process being gone (out of descriptors, say) is raised, not taken for that."""
     if DARWIN:
-        return _darwin.proc_stat(pid)
+        return _darwin.proc_stat(pid, strict=strict)
     try:
         with open(f"/proc/{int(pid)}/stat") as f:
             data = f.read()
@@ -1015,10 +1015,10 @@ def is_agent(pid: int, strict: bool = False) -> bool:
     """Whether a process is an agent session's. With `strict`, a read that fails for another reason
     than the process being gone or closed to us is raised, not taken for "no"."""
     if DARWIN:
-        comm = _darwin.proc_comm(pid)
+        comm = _darwin.proc_comm(pid, strict=strict)
         if comm is None:
             return False
-        return comm in AGENT_COMM or bool(AGENT_EXE.search(_darwin.proc_path(pid) or ""))
+        return comm in AGENT_COMM or bool(AGENT_EXE.search(_darwin.proc_path(pid, strict=strict) or ""))
     try:
         with open(f"/proc/{pid}/comm") as f:
             if f.read().strip() in AGENT_COMM:
@@ -1067,7 +1067,7 @@ def live_threads() -> dict[str, list[list[int]]]:
             except (FileNotFoundError, ProcessLookupError, PermissionError):
                 continue
         thread = next((v[len(prefix):] for v in entries if v.startswith(prefix)), b"")
-        thread = thread.decode(errors="replace").strip()[:200]
+        thread = common.thread_id(thread.decode(errors="replace"))
         stat = proc_stat(pid, strict=True)
         if thread and stat and stat[1] not in ("Z", "X"):
             out.setdefault(thread, []).append([pid, stat[0]])
@@ -1143,17 +1143,14 @@ def proc_children(pid: int) -> list[int]:
 def tagged_processes(job: str, exclude: int | None = None) -> list[int]:
     """This user's processes whose environment says they belong to build `job` (BUILDQ_JOB),
     including any that left the build's process group."""
+    if DARWIN:
+        stats, _, _ = _scan_own_stats()
+        me = os.getpid()
+        return [pid for pid in _darwin_tagged(job, stats) if pid != exclude and pid != me]
     tag = f"BUILDQ_JOB={job}".encode()
     found = []
     for pid in own_pids():
         if pid == exclude or pid == os.getpid():
-            continue
-        if DARWIN:
-            entries = _darwin.proc_environ(pid)
-            if entries is not None and tag in entries:
-                ident = proc_identity(pid)
-                if ident and ident[1] not in ("Z", "X"):
-                    found.append(pid)
             continue
         try:
             with open(f"/proc/{pid}/environ", "rb") as f:
