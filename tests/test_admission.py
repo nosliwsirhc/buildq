@@ -300,6 +300,35 @@ class Admission(DaemonCase):
         self.assertEqual((kept.slots, kept.slot, kept.workspace_base, kept.workspace),
                          (2, 2, first.workspace, first.workspace + "-2"))
 
+    def test_a_slotted_build_shows_the_copy_it_ran_in(self):
+        self.with_check_lane()
+        target = os.path.join(self.tmp.name, "cache", "qc")
+        with mock.patch.dict(os.environ, {"HOME": self.tmp.name}):  # (buildq top lists folders in home)
+            first, second, third = (self.slotted(target) for _ in range(3))
+        base = "target:" + os.path.realpath(target)
+        self.assertIn(os.path.realpath(target) + "-2", second.write_dirs)  # its own copy, for buildq top
+        self.assertNotIn(os.path.realpath(target), second.write_dirs)
+        rows = []
+        with mock.patch.object(self.daemon.metrics, "build", side_effect=rows.append):
+            third.workspace = base + "-2"  # offered copy 2 last, then cancelled before it started
+            self.daemon.cancel(third, self.now + 10)
+            self.finish(second)
+        recorded = {row["id"]: row["workspace"] for row in rows}
+        self.assertEqual(recorded[second.id], base + "-2")
+        self.assertEqual(recorded[third.id], base)  # it ran nowhere: its first copy
+        self.assertTrue(all(row["repo"] == base for row in rows))  # one project, whichever copy
+
+    def test_a_copy_named_on_the_command_line_shows_too(self):
+        self.with_check_lane()
+        target = os.path.join(self.tmp.name, "cache", "qc")
+        argv = ("env", f"CARGO_TARGET_DIR={target}", "bash", "check.sh")  # (inline, not in the environment)
+        with mock.patch.dict(os.environ, {"HOME": self.tmp.name}):
+            first = self.submit(argv, lane="check", cwd=self.workdir(), slots=2)
+            second = self.submit(argv, lane="check", cwd=self.workdir(), slots=2)
+        self.assertEqual(self.states(first, second), ["running", "running"])
+        self.assertIn(os.path.realpath(target) + "-2", second.write_dirs)
+        self.assertNotIn(os.path.realpath(target), second.write_dirs)
+
     def test_two_in_one_group_queued_in_the_same_pass_start_one_at_a_time(self):
         self.with_check_lane()
         self.daemon.cfg.max_jobs = 0  # hold both in the queue
