@@ -948,7 +948,8 @@ class SchedulerMixin:
         copies = [(slot, commands.slot_workspace(t.workspace_base, slot)) for slot in range(1, t.slots + 1)]
         free = [c for c in copies if (group, c[1]) not in busy]
         passable = [c for c in copies if self.workspace_holder(busy, group, c[1], weight, now) is None]
-        held = [c for c in copies if busy[(group, c[1])].state == "queued"] if not passable else []
+        held = sorted((c for c in copies if busy[(group, c[1])].state == "queued"),  # a weak hold first
+                      key=lambda c: self.waited_out(busy[(group, c[1])], now)) if not passable else []
         t.slot, t.workspace = (free or passable or held or copies)[0]
 
     def build_env(self, t: Ticket, caller_env: dict | None = None) -> dict:
@@ -1057,7 +1058,7 @@ class SchedulerMixin:
                                        if t.jobserver and k != "CARGO_MAKEFLAGS"
                                        and tools.uses_makeflags_jobserver(tool) else "")
                 parallel[k] = commands.with_make_flags(rest, mine)
-            if t.slots > 1:
+            if t.slots > 1 and lane.exclusive:
                 parallel["BUILDQ_SLOT"] = str(t.slot or 1)  # which copy of its workspace it has (offer_slot)
             common.write_json(os.path.join(t.dir, "parallel.json"), parallel)
             t.nice = None

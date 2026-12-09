@@ -294,6 +294,9 @@ class Admission(DaemonCase):
         self.addCleanup(lambda: (again.stop_memory_watch(), [again.close_jobserver(x) for x in again.tickets.values()]))
         again.load_tickets(self.now + 10)
         kept = again.tickets[second.id]
+        with open(os.path.join(first.dir, "ticket.json")) as f:
+            broken = ticket.Ticket.from_record({**json.load(f), "workspace_base": None}, first.dir)
+        self.assertEqual(broken.slots, 1)  # copies but no first one: nothing to choose between
         self.assertEqual((kept.slots, kept.slot, kept.workspace_base, kept.workspace),
                          (2, 2, first.workspace, first.workspace + "-2"))
 
