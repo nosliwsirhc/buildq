@@ -82,8 +82,11 @@ jobs:
           if grep -E "^test_.*\((test_end_to_end\.)?ScopeTests[^)]*\).* skipped|test_make_follows_its_jobserver.* skipped" "$RUNNER_TEMP/tests.log"; then
             echo "::error::the systemd paths weren't exercised"; exit 1
           fi
-          # nothing in the whole suite skipped here: the summary is a bare OK
-          grep -qE "^OK$" "$RUNNER_TEMP/tests.log" || { echo "::error::some tests were skipped or failed"; grep -E "^(OK|FAILED)" "$RUNNER_TEMP/tests.log"; exit 1; }
+          # only macOS-only tests in test_darwin may skip on Linux systemd CI
+          grep -qE "^OK( \(skipped=[0-9]+\))?$" "$RUNNER_TEMP/tests.log" || { echo "::error::tests failed"; grep -E "^(OK|FAILED)" "$RUNNER_TEMP/tests.log"; exit 1; }
+          if grep -E " \.\.\. skipped( |$)" "$RUNNER_TEMP/tests.log" | grep -vE "^test_[^ ]+ \(test_darwin\.[^)]+\) \.\.\. skipped 'macOS backend'$"; then
+            echo "::error::some Linux tests were skipped"; exit 1
+          fi
           echo "ScopeTests passed: $(grep -cE 'ScopeTests[^)]*\) \.\.\. ok$' "$RUNNER_TEMP/tests.log")"
       - name: Example config loads, with systemd checking its lane properties
         run: python3 bin/buildqd --check-config --config config.example.toml
