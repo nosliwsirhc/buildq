@@ -24,7 +24,7 @@ import types
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 
-from . import commands, common, config, machine, metrics, supervisor
+from . import commands, common, config, machine, metrics, runners, supervisor
 from .commands import GIT_ENV
 from .common import DEVNULL, FINISHED, PENDING, UID, VERSION
 from .config import Config, Lane
@@ -233,7 +233,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
         if wanted not in ("auto", "systemd", "cgroup", "direct"):
             common.log(f"BUILDQ_RUNNER={wanted!r} isn't auto, systemd, cgroup or direct; using {cfg.runner}")
             wanted = cfg.runner
-        if os.environ.get("INVOCATION_ID") and wanted != "systemd":
+        if os.environ.get("INVOCATION_ID") and wanted != "systemd" and not machine.DARWIN:
             # Running as a systemd service: the direct runner would put every build inside the
             # daemon's own small cgroup. A slow probe under load mustn't pick it.
             if wanted == "cgroup":
@@ -244,6 +244,11 @@ class Daemon(GitHubMixin, SchedulerMixin):
             if wanted != "auto":
                 common.log(f"runner = {wanted!r} can't be used while buildqd runs as a systemd service; using systemd")
             wanted = "systemd"
+        if machine.DARWIN:
+            problem = runners.linux_only_runner(wanted)
+            if problem:
+                raise RunnerUnavailableError(problem)
+            return self.runners["direct"]  # macOS: no systemd or cgroups to probe
         explicit_cg_root = bool(os.environ.get("BUILDQ_CGROUP_ROOT", "").strip() or cfg.cgroup_root.strip())
         if wanted == "auto":
             if self._systemd_ok is None:
@@ -1375,10 +1380,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
         else:
             if children:
                 argv = machine.proc_cmdline(children[0]) or argv
-        try:
-            cwd = os.readlink(f"/proc/{pid}/cwd")
-        except OSError:
-            pass
+        cwd = machine.proc_cwd(pid) or cwd
         argv = argv or [f"(holder of {os.path.basename(path)})"]
         t = Ticket(tid, argv, cwd, lane, commands.command_key(argv, cwd, lane, self.cfg.script_labels), now, None)
         t.state, t.started, t.running_since, t.runner = "running", now, now, "outside"
@@ -2100,6 +2102,8 @@ def main(argv=None) -> None:
         m = Machine()
         cfg = config.load_config_file(args.config, m.mem_total, m.ncpu)
         wanted = os.environ.get("BUILDQ_RUNNER") or cfg.runner
+        if runners.linux_only_runner(wanted):
+            sys.exit(runners.linux_only_runner(wanted))
         if wanted in ("auto", "systemd") and SystemdRunner.available():
             for lane in cfg.lanes.values():
                 problem = SystemdRunner.check_lane(lane)

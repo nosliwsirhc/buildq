@@ -718,6 +718,13 @@ properties = { MemoryMax = "48M" }
         self.assertLess(elapsed, 6.0, f"subreaper zombie wait stalled for {elapsed:.1f}s")
         p1, p2 = (int(x) for x in read_text(pid_out).split())
         self.assertIsNone(machine.proc_stat(p1), "background process-group child leaked")
+        if sys.platform != "linux":
+            # Only Linux's PR_SET_CHILD_SUBREAPER adopts a grandchild that cleared its environment,
+            # left the session and lost its parent; on macOS it belongs to launchd. Don't leave it.
+            ident = machine.proc_identity(p2)
+            if ident is not None:
+                machine.pidfd_signal(p2, ident[0], signal.SIGKILL)
+            return
         self.assertIsNone(machine.proc_stat(p2), "adopted env-cleared detached grandchild leaked")
 
     def test_daemon_single_instance_flock_and_logs_tail_zero(self):
@@ -766,7 +773,7 @@ class InstallScriptTests(unittest.TestCase):
 
     def test_rejects_non_linux_os_with_friendly_message(self):
         with tempfile.TemporaryDirectory() as tmp:
-            bindir = self._stub_bin(tmp, {"uname": "#!/bin/sh\necho Darwin\n"})
+            bindir = self._stub_bin(tmp, {"uname": "#!/bin/sh\necho FreeBSD\n"})
             res = subprocess.run(
                 ["/bin/sh", self.INSTALL_SH, "--check"],
                 env={"PATH": f"{bindir}:{os.environ.get('PATH', '')}", "HOME": tmp},
@@ -774,8 +781,21 @@ class InstallScriptTests(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("only runs on Linux", res.stdout)
-            self.assertIn("macOS", res.stdout)
+            self.assertIn("FreeBSD", res.stdout)
 
+    def test_accepts_macos_with_the_direct_runner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = self._stub_bin(tmp, {"uname": "#!/bin/sh\necho Darwin\n"})
+            res = subprocess.run(
+                ["/bin/sh", self.INSTALL_SH, "--check"],
+                env={"PATH": f"{bindir}:{os.environ.get('PATH', '')}", "HOME": tmp},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotIn("only runs on Linux", res.stdout)
+            self.assertIn("detected macOS", res.stdout)
+            self.assertIn("direct runner", res.stdout)
+
+    @unittest.skipUnless(sys.platform == "linux", "simulates a Linux distro's package manager and util-linux flock")
     def test_detects_missing_deps_and_prints_pkg_manager_command(self):
         with tempfile.TemporaryDirectory() as tmp:
             # Isolated PATH with no python3, no flock, plus fake apk + sudo + basic POSIX tools.
@@ -799,6 +819,7 @@ class InstallScriptTests(unittest.TestCase):
             self.assertIn("apk add python3 util-linux-misc", res.stdout)
             self.assertNotIn("SHOULD_NOT_RUN_NONINTERACTIVE", res.stdout)
 
+    @unittest.skipUnless(sys.platform == "linux", "simulates a Linux distro's package manager and util-linux flock")
     def test_install_deps_runs_detected_pkg_manager_and_verifies(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = os.path.join(tmp, "installed.log")
@@ -1000,7 +1021,7 @@ class InstallScriptTests(unittest.TestCase):
                            "dirname", "basename", "wc", "cp", "rm", "mv", "ln", "mkdir", "cat", "tail", "readlink", "realpath", "sleep", "date"),
             )
             # 1) Spaces and & are safely quoted without sed expansion.
-            prefix1 = os.path.join(tmp, "my tools & builds")
+            prefix1 = os.path.join(os.path.realpath(tmp), "my tools & builds")  # (macOS: /var is /private/var)
             res1 = subprocess.run(
                 ["/bin/sh", self.INSTALL_SH, "--no-start"],
                 env={
@@ -1018,7 +1039,7 @@ class InstallScriptTests(unittest.TestCase):
             self.assertIn(f'ExecStart="{prefix1}/bin/buildqd"', unit1)
 
             # 2) Literal `$` in executable path is NOT doubled (systemd does not expand $ in argv[0]).
-            prefix2 = os.path.join(tmp, "build$q")
+            prefix2 = os.path.join(os.path.realpath(tmp), "build$q")
             res2 = subprocess.run(
                 ["/bin/sh", self.INSTALL_SH, "--no-start"],
                 env={
@@ -1122,6 +1143,7 @@ class InstallScriptTests(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(claude, "skills", "buildq")))
             self.assertNotIn("buildq-rustc-guard", read_text(guard_cfg))
 
+    @unittest.skipUnless(sys.platform == "linux", "simulates a Linux distro's package manager and util-linux flock")
     def test_interactive_prompt_decline_and_accept_via_pty(self):
         import pty
         import select

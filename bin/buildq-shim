@@ -267,6 +267,25 @@ def passed_through() -> bool:
     if os.environ.get("GITHUB_ACTIONS") and os.environ.get("RUNNER_NAME"):
         return True
     pid = os.getppid()
+    if sys.platform == "darwin":  # no /proc: one `ps` listing of every process's parent and name
+        try:
+            out = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True,
+                                 timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return False
+        procs = {}
+        for line in out.splitlines():
+            fields = line.split(None, 2)
+            if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
+                procs[int(fields[0])] = (int(fields[1]), os.path.basename(fields[2].strip()))
+        for _ in range(40):
+            if pid <= 1 or pid not in procs:
+                return False
+            ppid, name = procs[pid]
+            if name in ("rust-analyzer", "rust-analyzer-proc-macro-srv"):
+                return True
+            pid = ppid
+        return False
     for _ in range(40):
         try:
             with open(f"/proc/{pid}/comm") as f:

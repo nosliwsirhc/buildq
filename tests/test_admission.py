@@ -1363,6 +1363,8 @@ class AgentProcesses(unittest.TestCase):
         self.addCleanup(stop)
         return proc, int(proc.stdout.readline())
 
+    @unittest.skipUnless(sys.platform == "linux", "macOS names a process after its executable's real file, "
+                         "so a symlinked Python can't pose as an agent")
     def test_an_agent_above_a_client_is_found_and_seen_to_go(self):
         proc, child = self.session()
         above = machine.agents_above(child)
@@ -1388,6 +1390,8 @@ class AgentProcesses(unittest.TestCase):
                     "/home/u/Code/claude/versions/notes/readme"):
             self.assertFalse(machine.AGENT_EXE.search(exe), exe)
 
+    @unittest.skipUnless(sys.platform == "linux", "macOS names a process after its executable's real file, "
+                         "so a symlinked Python can't pose as an agent")
     def test_antigravity_process_counts_as_an_agent(self):
         for name in ("antigravity", "agy"):
             fake = os.path.join(self.tmp.name, name)

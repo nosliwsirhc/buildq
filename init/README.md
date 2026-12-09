@@ -66,6 +66,24 @@ On a long-running non-systemd machine, pick the ready-made service file for your
 - **Simple cron fallback (no root):** add `@reboot $HOME/.local/bin/buildq daemon start` to
   `crontab -e`.
 
+## macOS
+
+buildq also runs on macOS (Python 3.11+, for example `brew install python@3.13`). `./install.sh`
+works the same way and `runner = "auto"` picks the `direct` runner: builds are measured through
+macOS's own process APIs, paused with SIGSTOP/SIGCONT, held to their lane's `MemoryMax` by the
+daemon's watchdog, and cleaned up by process group, session and `BUILDQ_JOB` tag. `runner =
+"systemd"` and `runner = "cgroup"` are Linux-only and refused with a clear message.
+
+To start `buildqd` at login, edit and copy the LaunchAgent
+[`launchd/io.buildq.daemon.plist`](launchd/io.buildq.daemon.plist) to `~/Library/LaunchAgents/`
+(the file says how). While it is installed, `buildq daemon start|stop|restart` go through
+`launchctl`.
+
+Compared with Linux, macOS has no cgroups (so no kernel-enforced memory caps or freezer), no
+PSI (memory pressure comes from the kernel's pressure level; CPU pressure reads 0) and no child
+subreaper: a process that clears its environment, leaves the build's session and loses its parent
+before buildq sees it can outlive its build.
+
 ## Optional: kernel-enforced memory limits without systemd
 
 In `direct` mode, buildq checks each build's memory once a second and stops a runaway build if it

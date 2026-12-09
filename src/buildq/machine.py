@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: MIT
-"""Linux /proc, PSI, cgroup v2, disk, flock, and agent-process inspection."""
+"""Linux /proc, PSI, cgroup v2, disk, flock, and agent-process inspection.
+
+On macOS the same functions answer from libproc, sysctl and the Mach host API (`_darwin`); the
+cgroup, PSI-file and flock helpers find nothing there and say so the way they do on a Linux
+without those features."""
 
 from __future__ import annotations
 
@@ -12,17 +16,25 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
+import threading
 import time
 
 from .common import DEVNULL, KIB, MIB, UID
 
 CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 PR_SET_CHILD_SUBREAPER = 36
+DARWIN = sys.platform == "darwin"
+if DARWIN:
+    from . import _darwin
 
 
 def set_child_subreaper() -> bool:
     """Mark this process as a subreaper (Linux 3.4+) so orphaned grandchildren are reparented here
-    instead of PID 1, preserving process-tree membership and cumulative CPU accounting."""
+    instead of PID 1, preserving process-tree membership and cumulative CPU accounting. macOS has
+    no subreapers: False."""
+    if DARWIN:
+        return False
     try:
         libc = ctypes.CDLL(None)
         return libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
@@ -31,12 +43,19 @@ def set_child_subreaper() -> bool:
 
 def cpu_times() -> tuple[int, int]:
     """(all jiffies, idle + iowait jiffies) summed over every CPU, from /proc/stat."""
+    if DARWIN:
+        return _darwin.cpu_times()
     with open("/proc/stat") as f:
         fields = [int(x) for x in f.readline().split()[1:9]]
     return sum(fields), fields[3] + fields[4]
 
 
 def meminfo() -> dict[str, int]:
+    if DARWIN:  # the /proc/meminfo names Machine reads, from hw.memsize, vm_statistics64, vm.swapusage
+        total = _darwin.mem_total()
+        swap_total, swap_used = _darwin.swap_usage()
+        return {"MemTotal": total, "MemAvailable": _darwin.mem_available(total),
+                "SwapTotal": swap_total, "SwapFree": max(0, swap_total - swap_used)}
     out = {}
     with open("/proc/meminfo") as f:
         for line in f:
@@ -48,7 +67,13 @@ def meminfo() -> dict[str, int]:
 
 
 def pressure(resource: str, kind: str) -> float:
-    """avg10 of /proc/pressure/<resource> for "some" or "full"; 0 where PSI is unavailable."""
+    """avg10 of /proc/pressure/<resource> for "some" or "full"; 0 where PSI is unavailable. On
+    macOS, memory pressure is the kernel's pressure level put on the same scale; CPU has none."""
+    if DARWIN:
+        if resource != "memory":
+            return 0.0
+        full, some = _darwin.memory_pressure()
+        return full if kind == "full" else some
     try:
         with open(f"/proc/pressure/{resource}") as f:
             for line in f:
@@ -389,6 +414,8 @@ def proc_stat(pid, strict: bool = False):
     """(start time in clock ticks since boot, state letter, parent pid) of a process, from one read
     of its stat line, or None if it's gone. With `strict`, a read that fails for another reason
     than the process being gone (out of descriptors, say) is raised, not taken for that."""
+    if DARWIN:
+        return _darwin.proc_stat(pid)
     try:
         with open(f"/proc/{int(pid)}/stat") as f:
             data = f.read()
@@ -404,6 +431,8 @@ def proc_stat(pid, strict: bool = False):
 
 def proc_stat_full(pid: int):
     """(start_ticks, state, ppid, pgrp, sid, utime, stime, cutime, cstime) from /proc/<pid>/stat."""
+    if DARWIN:
+        return _darwin.proc_stat_full(pid, max(1, CLK_TCK))
     try:
         with open(f"/proc/{int(pid)}/stat") as f:
             data = f.read()
@@ -420,7 +449,10 @@ def proc_memory(pid: int) -> tuple[int, int] | None:
     Reads /proc/<pid>/smaps_rollup (Pss_Anon + Pss_Shmem, SwapPss) so shared CoW pages aren't
     double-counted across forked workers and file-backed page cache is excluded (matching cgroup
     memory.stat). Falls back to /proc/<pid>/status (RssAnon + RssShmem, VmSwap) where smaps_rollup
-    isn't available. Returns None if neither file could be read."""
+    isn't available. Returns None if neither file could be read. On macOS: the process's physical
+    footprint (proc_pid_rusage), which already counts its compressed and swapped pages."""
+    if DARWIN:
+        return _darwin.proc_memory(pid)
     try:
         with open(f"/proc/{pid}/smaps_rollup") as f:
             vals: dict[str, int] = {}
@@ -458,6 +490,8 @@ def proc_memory(pid: int) -> tuple[int, int] | None:
 
 def proc_io(pid: int) -> tuple[int, int] | None:
     """(read_bytes, write_bytes) from /proc/<pid>/io, or None."""
+    if DARWIN:
+        return _darwin.proc_io(pid)
     try:
         rb = wb = 0
         with open(f"/proc/{pid}/io") as f:
@@ -477,8 +511,13 @@ def _scan_own_stats():
     stats: dict[int, tuple] = {}
     children: dict[int, list[int]] = collections.defaultdict(list)
     by_sid: dict[int, list[int]] = collections.defaultdict(list)
-    for pid in own_pids():
-        s = proc_stat_full(pid)
+    if DARWIN:  # one sysctl for every process; CPU times are read later, for a build's own tree only
+        clk = max(1, CLK_TCK)
+        listing = ((pid, _darwin.proc_stat_full(pid, clk, info, with_times=False))
+                   for pid, info in _darwin.all_kinfo(UID).items())
+    else:
+        listing = ((pid, proc_stat_full(pid)) for pid in own_pids())
+    for pid, s in listing:
         if s is None:
             continue
         stats[pid] = s
@@ -502,6 +541,11 @@ def _collect_tree(root_pid: int | None, root_start: int | None, job: str, stats:
             if spid not in members:
                 members.add(spid)
                 queue_pids.append(spid)
+        if DARWIN:  # no subreaper: a process that left the session too is found by its BUILDQ_JOB tag
+            for tpid in _darwin_tagged(job, stats):
+                if tpid not in members:
+                    members.add(tpid)
+                    queue_pids.append(tpid)
         while queue_pids:
             cur = queue_pids.popleft()
             for ch in children.get(cur, ()):
@@ -545,14 +589,50 @@ def _collect_tree(root_pid: int | None, root_start: int | None, job: str, stats:
     return ordered, sup_alive
 
 
+_job_tags: dict[tuple[int, int], str | None] = {}
+_job_tags_lock = threading.Lock()  # (the daemon's tick and its memory watch both scan)
+
+
+def _darwin_tagged(job: str, stats: dict) -> list[int]:
+    """This user's live processes (of a scan's `stats`) whose environment carries BUILDQ_JOB=job.
+    A process's environment as KERN_PROCARGS2 reports it is fixed at exec, so each (pid, start) is
+    read once and remembered while it lives."""
+    prefix = b"BUILDQ_JOB="
+    live = set()
+    found = []
+    with _job_tags_lock:
+        for pid, s in stats.items():
+            key = (pid, s[0])
+            live.add(key)
+            if key not in _job_tags:
+                env = _darwin.proc_environ(pid) if pid != os.getpid() else None
+                tag = next((e[len(prefix):] for e in env or () if e.startswith(prefix)), None)
+                _job_tags[key] = tag.decode(errors="replace") if tag is not None else None
+            if _job_tags[key] == job and s[1] not in ("Z", "X"):
+                found.append(pid)
+        for key in [k for k in _job_tags if k not in live]:
+            del _job_tags[key]
+    return found
+
+
 def proc_tree_descendants(root_pid: int) -> list[tuple[int, int]]:
-    """All live descendant `(pid, start_time)` pairs of `root_pid` (excluding `root_pid`)."""
-    stats, children, _ = _scan_own_stats()
+    """All live descendant `(pid, start_time)` pairs of `root_pid` (excluding `root_pid`). On macOS,
+    where an orphan goes to launchd rather than to a subreaper, a session leader's descendants also
+    take in the processes still in its session, and theirs."""
+    stats, children, by_sid = _scan_own_stats()
     if root_pid not in stats:
         return []
     seen = {root_pid}
     queue_pids = collections.deque([root_pid])
     out: list[tuple[int, int]] = []
+    if DARWIN and stats[root_pid][4] == root_pid:
+        for spid in by_sid.get(root_pid, ()):
+            s = stats.get(spid)
+            if spid not in seen and s is not None:
+                seen.add(spid)
+                queue_pids.append(spid)
+                if s[1] not in ("Z", "X"):
+                    out.append((spid, s[0]))
     while queue_pids:
         cur = queue_pids.popleft()
         for ch in children.get(cur, ()):
@@ -654,6 +734,16 @@ def biggest_processes(count: int = 6, at_least: int = 256 * MIB, deadline: float
     unreclaimable memory + swap from /proc/<pid>/status."""
     found = []
     complete = True
+    if DARWIN:  # this user's processes by footprint (others' can't be read without root)
+        for pid, info in _darwin.all_kinfo(UID).items():
+            if deadline is not None and time.monotonic() > deadline:
+                complete = False
+                break
+            mem = _darwin.proc_memory(pid)
+            if mem is not None and mem[0] + mem[1] >= at_least:
+                found.append((mem[0], mem[1], f"pid {pid}", info[5]))
+        found.sort(key=lambda e: e[0] + e[1], reverse=True)
+        return found[:count], complete
     try:
         entries = os.listdir("/proc")
     except OSError:
@@ -740,7 +830,9 @@ def cgroup_memory_max(path: str) -> str | None:
 
 
 def boot_id() -> str | None:
-    """Kernel boot UUID from /proc/sys/kernel/random/boot_id."""
+    """Kernel boot UUID from /proc/sys/kernel/random/boot_id (kern.bootsessionuuid on macOS)."""
+    if DARWIN:
+        return _darwin.boot_id()
     try:
         with open("/proc/sys/kernel/random/boot_id") as f:
             return f.read().strip() or None
@@ -750,7 +842,8 @@ def boot_id() -> str | None:
 
 def pidfd_signal(pid: int, start: int | None, sig: int) -> bool:
     """Send `sig` to `(pid, start)` pinned via Linux pidfd_open + pidfd_send_signal (immune to PID
-    reuse). Falls back to re-verified os.kill if the kernel lacks pidfd support."""
+    reuse). Falls back to re-verified os.kill if the kernel lacks pidfd support, as on macOS, where
+    the start time read just before the kill is what pins the process."""
     if not isinstance(pid, int) or pid <= 1:
         return False
     pidfd_open = getattr(os, "pidfd_open", None)
@@ -793,6 +886,8 @@ def proc_ppid_comm(pid: int) -> tuple[int | None, str | None]:
     if s is None or s[2] <= 0:
         return None, None
     ppid = s[2]
+    if DARWIN:
+        return ppid, _darwin.proc_comm(ppid)
     try:
         with open(f"/proc/{ppid}/comm", errors="replace") as f:
             return ppid, f.read().strip()
@@ -825,7 +920,8 @@ def _cmdline_is_buildqd(cmd: list[str]) -> bool:
     base0 = os.path.basename(cmd[0])
     if base0 == "buildqd":
         return True
-    if not re.fullmatch(r"python(\d+(\.\d+)*)?", base0):
+    # (macOS framework Pythons re-execute as .../Python.app/Contents/MacOS/Python)
+    if not re.fullmatch(r"python(\d+(\.\d+)*)?", base0) and not (DARWIN and base0 == "Python"):
         return False
     i = 1
     while i < len(cmd):
@@ -849,7 +945,11 @@ def pid_is_buildqd(pid: int, start: int | None = None) -> bool:
     if not isinstance(pid, int) or pid <= 1:
         return False
     try:
-        if os.stat(f"/proc/{pid}").st_uid != UID:
+        if DARWIN:
+            info = _darwin.kinfo(pid)
+            if info is None or info[4] != UID:
+                return False
+        elif os.stat(f"/proc/{pid}").st_uid != UID:
             return False
     except OSError:
         return False
@@ -874,6 +974,14 @@ def proc_gone(pid, start) -> bool:
     stat = proc_stat(pid)
     if stat is not None:
         return stat[0] != start or stat[1] in ("Z", "X")
+    if DARWIN:  # no /proc/<pid> to look at: ask the kernel whether anything has the pid
+        try:
+            os.kill(int(pid), 0)
+        except (ProcessLookupError, ValueError, TypeError, OverflowError):
+            return True
+        except OSError:
+            return False
+        return False
     try:
         os.stat(f"/proc/{int(pid)}")
     except (FileNotFoundError, ProcessLookupError, ValueError, TypeError, OverflowError):
@@ -885,6 +993,9 @@ def proc_gone(pid, start) -> bool:
 
 def own_pids():
     """The pids of this user's processes, from /proc."""
+    if DARWIN:
+        yield from _darwin.all_kinfo(UID)
+        return
     for entry in os.listdir("/proc"):
         if entry.isdigit():
             try:
@@ -903,6 +1014,11 @@ T3_THREAD_VAR = "T3CODE_THREAD_ID"  # T3 sets it for a thread's agent process, a
 def is_agent(pid: int, strict: bool = False) -> bool:
     """Whether a process is an agent session's. With `strict`, a read that fails for another reason
     than the process being gone or closed to us is raised, not taken for "no"."""
+    if DARWIN:
+        comm = _darwin.proc_comm(pid)
+        if comm is None:
+            return False
+        return comm in AGENT_COMM or bool(AGENT_EXE.search(_darwin.proc_path(pid) or ""))
     try:
         with open(f"/proc/{pid}/comm") as f:
             if f.read().strip() in AGENT_COMM:
@@ -940,11 +1056,16 @@ def live_threads() -> dict[str, list[list[int]]]:
     for pid in own_pids():
         if not is_agent(pid, strict=True):
             continue
-        try:
-            with open(f"/proc/{pid}/environ", "rb") as f:
-                entries = f.read().split(b"\0")
-        except (FileNotFoundError, ProcessLookupError, PermissionError):
-            continue
+        if DARWIN:
+            entries = _darwin.proc_environ(pid)
+            if entries is None:
+                continue
+        else:
+            try:
+                with open(f"/proc/{pid}/environ", "rb") as f:
+                    entries = f.read().split(b"\0")
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
         thread = next((v[len(prefix):] for v in entries if v.startswith(prefix)), b"")
         thread = thread.decode(errors="replace").strip()[:200]
         stat = proc_stat(pid, strict=True)
@@ -977,6 +1098,8 @@ def proc_alive(pid, start) -> bool:
 
 
 def proc_cmdline(pid: int) -> list[str]:
+    if DARWIN:
+        return _darwin.proc_cmdline(pid)
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             return [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
@@ -985,6 +1108,8 @@ def proc_cmdline(pid: int) -> list[str]:
 
 
 def proc_cgroup(pid: int) -> str | None:
+    if DARWIN:
+        return None
     try:
         with open(f"/proc/{pid}/cgroup") as f:
             for line in f:
@@ -995,7 +1120,19 @@ def proc_cgroup(pid: int) -> str | None:
     return None
 
 
+def proc_cwd(pid: int) -> str | None:
+    """A process's working directory, or None if it can't be read."""
+    if DARWIN:
+        return _darwin.proc_cwd(pid)
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return None
+
+
 def proc_children(pid: int) -> list[int]:
+    if DARWIN:
+        return _darwin.children_of(pid, UID)
     try:
         with open(f"/proc/{pid}/task/{pid}/children") as f:
             return [int(x) for x in f.read().split()]
@@ -1010,6 +1147,13 @@ def tagged_processes(job: str, exclude: int | None = None) -> list[int]:
     found = []
     for pid in own_pids():
         if pid == exclude or pid == os.getpid():
+            continue
+        if DARWIN:
+            entries = _darwin.proc_environ(pid)
+            if entries is not None and tag in entries:
+                ident = proc_identity(pid)
+                if ident and ident[1] not in ("Z", "X"):
+                    found.append(pid)
             continue
         try:
             with open(f"/proc/{pid}/environ", "rb") as f:
@@ -1148,7 +1292,11 @@ def find_gh() -> str:
 
 
 def find_flock_holder(path: str, inode: int) -> int | None:
-    for entry in os.listdir("/proc"):
+    try:
+        entries = os.listdir("/proc")
+    except OSError:  # no /proc (macOS): no flock holders can be found
+        return None
+    for entry in entries:
         if not entry.isdigit():
             continue
         try:

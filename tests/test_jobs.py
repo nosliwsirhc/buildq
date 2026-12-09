@@ -782,6 +782,7 @@ class FlockSlots(DaemonCase):
         self.daemon.scan_flock_slots(self.now + 5)
         self.assertFalse([t for t in self.daemon.tickets if t.startswith("flock:")])
 
+    @unittest.skipUnless(sys.platform == "linux", "flock holders are found through /proc/locks")
     def test_slots_with_the_same_name_in_different_places_are_different(self):
         self.slots(os.path.join(self.tmp.name, "*", "slot.lock"))
         holders = []
@@ -1521,7 +1522,7 @@ class ClientAndGuardHelpers(unittest.TestCase):
     def test_rustc_guard_stat_parser_handles_spaces_parens_and_newlines(self):
         with open(os.path.join(ROOT, "bin", "buildq-rustc-guard")) as f:
             script = f.read()
-        match = re.search(r"pid=\$\(awk '([^']+)' \"/proc/\$pid/stat\"", script)
+        match = re.search(r"parent_of\(\) \{ awk '([^']+)' \"/proc/\$1/stat\"", script)
         self.assertIsNotNone(match)
         awk_prog = match.group(1)
         with tempfile.TemporaryDirectory() as tmp:

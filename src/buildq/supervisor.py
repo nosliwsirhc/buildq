@@ -83,6 +83,14 @@ def signal_group(pgid: int, sig: int) -> bool:
         return True
 
 
+def _darwin_nofile_cap() -> int:
+    """The most open files older macOS lets setrlimit give one process: OPEN_MAX (10240), or
+    kern.maxfilesperproc if lower. There a soft RLIMIT_NOFILE above it, or RLIM_INFINITY, is EINVAL."""
+    from . import _darwin
+    per_proc = _darwin.sysctl_int("kern.maxfilesperproc") or 10240
+    return max(256, min(10240, per_proc))
+
+
 def apply_rlimits(limits) -> None:
     """The submitter's soft limits (open files, stack, core size), within this process's hard ones."""
     import resource
@@ -96,7 +104,15 @@ def apply_rlimits(limits) -> None:
             soft = value if hard == resource.RLIM_INFINITY or (0 <= value <= hard) else hard
             if value == resource.RLIM_INFINITY and hard != resource.RLIM_INFINITY:
                 soft = hard
-            resource.setrlimit(which, (soft, hard))
+            try:
+                resource.setrlimit(which, (soft, hard))
+            except (ValueError, OSError):
+                if not (machine.DARWIN and name == "NOFILE"):
+                    raise
+                # Older macOS refuses a soft limit above OPEN_MAX (or RLIM_INFINITY): take the most
+                # it allows rather than leave the build at the daemon's own limit.
+                cap = _darwin_nofile_cap()
+                resource.setrlimit(which, (min(soft, cap, hard), hard))
         except (ValueError, OSError):
             continue
 
@@ -386,9 +402,12 @@ def supervise(directory: str) -> int:
             for output in (combined, streams[2]):
                 output.write(text.encode())
 
-        if spec.get("runner") == "direct" and not subreaper_ok:
+        if spec.get("runner") == "direct" and not subreaper_ok and not machine.DARWIN:
             note("buildq: couldn't enable PR_SET_CHILD_SUBREAPER; refusing direct build without orphan cleanup\n")
             return code
+        # macOS has no subreaper: an orphan goes to launchd. This supervisor leads its own session
+        # and the build leads its own process group, so orphans are still found by session and
+        # group, and any that left both by their BUILDQ_JOB tag (machine.tagged_processes).
 
         # Direct cgroup v2 runner: move this supervisor into the build's cgroup BEFORE spawning
         # the child so every process of the build is born under the cgroup's limits.
@@ -499,6 +518,7 @@ def supervise(directory: str) -> int:
 
         last = time.monotonic()
         my_pid = os.getpid()
+        # (on macOS: the descendant walks and reaping below, without the subreaper's adoption)
         subreaper_active = spec.get("runner") in ("direct", "cgroup")
         forwarded_descendants = False
         while child.poll() is None:

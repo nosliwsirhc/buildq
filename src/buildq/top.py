@@ -413,6 +413,21 @@ class TopSampler:
         config = (overview or {}).get("config") or {}
         cores = ((overview or {}).get("machine") or {}).get("cores") or os.cpu_count() or 1
         out = {"cores": cores}
+        if sys.platform == "darwin":  # no /proc: the same figures from the Mach host API and sysctl
+            from . import machine
+            total, idle = machine.cpu_times()
+            rate = self.rate("machine:cpu", now, {"busy": total - idle, "total": total})
+            if rate.get("total"):
+                out["busy"] = rate["busy"] / rate["total"] * (os.cpu_count() or cores)
+            info = machine.meminfo()
+            out.update(mem_total=info["MemTotal"], mem_available=info["MemAvailable"],
+                       swap_total=info["SwapTotal"], swap_used=info["SwapTotal"] - info["SwapFree"])
+            out["psi_memory"] = {"some": machine.pressure("memory", "some"), "full": machine.pressure("memory", "full")}
+            out["psi_cpu"] = out["psi_io"] = {}
+            rows = ((overview or {}).get("running") or []) + ((overview or {}).get("queued") or [])
+            paths = list(dict.fromkeys(p for row in rows for p in (row.get("disk_paths") or []) if isinstance(p, str)))
+            out["filesystems"] = self.filesystems(now, paths, config.get("disk_floor"))
+            return out
         fields = (read_text("/proc/stat") or "cpu 0 0 0 0").splitlines()[0].split()[1:]
         ticks = [int(x) for x in fields[:8]] + [0] * (8 - len(fields[:8]))
         rate = self.rate("machine:cpu", now, {"busy": sum(ticks) - ticks[3] - ticks[4], "total": sum(ticks)})

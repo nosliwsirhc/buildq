@@ -14,10 +14,10 @@ import os
 import re
 import select
 import shlex
+import shutil
 import signal
 import socket
 import stat
-import struct
 import subprocess
 import sys
 import time
@@ -142,8 +142,10 @@ def connect(timeout: float, socket_timeout: float = 5) -> Channel | None:
         sock.settimeout(socket_timeout)
         try:
             sock.connect(socket_path())
-            uid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
-                                                      struct.calcsize("3i")))[1]
+            cred = common.peer_cred(sock)
+            if cred is None:
+                raise OSError("can't read the socket's peer credentials")
+            uid = cred[1]
             if uid != os.getuid():
                 sock.close()
                 note(f"refusing {socket_path()}: it belongs to uid {uid}, not to this user")
@@ -1711,17 +1713,20 @@ _SUPERVISOR_COMMS = frozenset(name[:15] for name in ("runsv", "s6-supervise", "s
 
 
 def _socket_peer_daemon(sock_path: str) -> tuple[int, int] | None:
-    """Ask the kernel (`SO_PEERCRED`) for `(pid, start)` of the same-UID buildqd on `sock_path`."""
+    """Ask the kernel (`SO_PEERCRED`, or macOS's LOCAL_PEERPID/LOCAL_PEERCRED) for `(pid, start)`
+    of the same-UID buildqd on `sock_path`."""
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(1.0)
     try:
         sock.connect(sock_path)
-        pid, uid, _gid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
-                                                             struct.calcsize("3i")))
+        cred = common.peer_cred(sock)
     except OSError:
         return None
     finally:
         sock.close()
+    if cred is None:
+        return None
+    pid, uid = cred
     if uid != os.getuid() or not machine.pid_is_buildqd(pid):
         return None
     ident = machine.proc_identity(pid)
@@ -1896,6 +1901,78 @@ def _daemon_stop_local(sdir: str, sock: str, pid_file: str) -> int:
     return 1
 
 
+LAUNCH_AGENT_LABEL = "io.buildq.daemon"
+
+
+def _launch_agent() -> tuple[str, str] | None:
+    """macOS: (launchd service target, plist path) of buildq's user LaunchAgent when one is installed
+    (~/Library/LaunchAgents/io.buildq.daemon.plist, from init/launchd/), unless BUILDQ_* settings
+    point this client at another daemon."""
+    if sys.platform != "darwin":
+        return None
+    if any(os.environ.get(k) for k in ("BUILDQ_SOCKET", "BUILDQ_STATE_DIR", "BUILDQ_CONFIG", "BUILDQ_RUNNER")):
+        return None
+    plist = os.path.expanduser(f"~/Library/LaunchAgents/{LAUNCH_AGENT_LABEL}.plist")
+    if not os.path.isfile(plist) or not shutil.which("launchctl"):
+        return None
+    return f"gui/{os.getuid()}/{LAUNCH_AGENT_LABEL}", plist
+
+
+def _launchctl(*args: str) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(["launchctl", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        return subprocess.CompletedProcess(["launchctl", *args], 1, "", str(e))
+
+
+def _daemon_via_launchd(action: str, target: str, plist: str, sdir: str, sock: str, pid_file: str) -> int | None:
+    """start/stop/restart through launchd, which owns a LaunchAgent's daemon (a daemon started beside
+    it would race it for the socket). None: the action isn't launchd's (reload, status, logs)."""
+    domain = target.rsplit("/", 1)[0]
+    loaded = _launchctl("print", target).returncode == 0
+    before = _live_daemon_target(sock, pid_file)
+    if action == "stop":
+        if loaded:
+            out = _launchctl("bootout", target)
+            if out.returncode != 0:
+                note(f"launchctl bootout {target} failed: {(out.stderr or out.stdout).strip()}")
+                return 1
+        deadline = time.monotonic() + 15.0
+        while before is not None and machine.pid_is_buildqd(before[0], before[1]) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if before is not None and machine.pid_is_buildqd(before[0], before[1]):
+            note(f"buildqd (pid {before[0]}) didn't stop within 15s")
+            return 1
+        print(f"buildqd stopped (LaunchAgent {LAUNCH_AGENT_LABEL} unloaded; `buildq daemon start` loads it again)")
+        return 0
+    if action not in ("start", "restart"):
+        return None
+    if not loaded:
+        out = _launchctl("bootstrap", domain, plist)
+        if out.returncode != 0:
+            note(f"launchctl bootstrap {domain} {plist} failed: {(out.stderr or out.stdout).strip()}")
+            return 1
+    elif action == "restart":
+        out = _launchctl("kickstart", "-k", target)
+        if out.returncode != 0:
+            note(f"launchctl kickstart -k {target} failed: {(out.stderr or out.stdout).strip()}")
+            return 1
+    elif before is None:
+        _launchctl("kickstart", target)  # loaded but not running (it stopped cleanly): run it now
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        reply = request({"op": "ping"}, timeout=1.0)
+        now = _live_daemon_target(sock, pid_file) if reply and reply.get("type") == "pong" else None
+        if now is not None and (action != "restart" or before is None or now[:2] != before[:2]):
+            print(f"buildqd {reply.get('version')} ({reply.get('runner')} runner, pid {now[0]}) "
+                  f"{'restarted' if action == 'restart' else 'running'} under launchd ({LAUNCH_AGENT_LABEL}) at {sock}")
+            return 0
+        time.sleep(0.15)
+    note(f"buildqd didn't answer at {sock} after launchctl {action} (see {common.default_log_file(sdir)})")
+    return 1
+
+
 def cmd_daemon(args) -> int:
     action = args.action
     if _use_systemd_unit():
@@ -1915,6 +1992,12 @@ def cmd_daemon(args) -> int:
     cfg = common.default_config()
     pid_file = common.default_pid_file(sdir)
     log_file = common.default_log_file(sdir)
+
+    agent = _launch_agent()
+    if agent is not None:
+        handled = _daemon_via_launchd(action, agent[0], agent[1], sdir, sock, pid_file)
+        if handled is not None:
+            return handled
 
     if action == "start":
         return _daemon_start_local(sdir, sock, cfg, pid_file, log_file)
