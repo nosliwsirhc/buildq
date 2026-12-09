@@ -135,6 +135,19 @@ Whatever `mem_percentile` is, a build that is stopped and queued again (to free 
 room for a CI job's build) is planned at least at the peak it reached before, with the margin, up
 to its lane's `MemoryMax` where that cap is enforced.
 
+On the maintainer's workstation, `mem_percentile = 95` (#98, 2026-12-08) goes to 80 as a trial
+from 2026-12-09. An analytic replay of the previous 14 days (9,450 builds with a percentile
+sample; [`contrib/trial-percentile.py`](../contrib/trial-percentile.py) prints the numbers) held
+about 7% less memory at 80 than at 95, with 2.7% of covered builds past their plan against 0.5%
+at 95, and the worst simultaneous over-plan growth at 11.5G against that machine's 16G
+`mem_floor`. The 50th percentile held 18% less but put 11.9% of builds past plan and the worst
+combined overrun at the whole floor, so it was not tried. Most commands there have tight peak
+history, which is why moving the percentile moves so little; the workstation's long waits in the
+same days were for busy workspaces, which no percentile changes. The trial is to be switched back
+to 95 at once on any kill for memory; throttling at `MemoryHigh` and a rare stopped-and-redone
+build are acceptable. It is judged after a few busy days from the analytics: kills, breaches and
+waits for memory against the days at 95.
+
 On the maintainer's workstation, `"never"` was tried for three days from 2026-11-17, after a
 baseline day under `"always"` (#67). It was to be switched back at once on an OOM kill, a memory
 stop of a build past its plan, available memory under the 16G floor, or more than 5% of heavy
