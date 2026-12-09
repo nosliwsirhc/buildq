@@ -53,7 +53,7 @@ class Ticket:
                "past_peak_attempts", "past_peak_over", "past_peak_most_over", "past_peak_freed",
                "past_peak_unknown", "past_peak_released", "release_est", "release_oom_base", "release_breach",
                "release_open_at_gap", "write_dirs", "ci_stops", "yields_to", "yield_until", "thread_id",
-               "slots", "workspace_base", "slot")
+               "slots", "workspace_base", "slot", "ran_in")
 
     def __init__(self, tid: str, argv: list[str], cwd: str, lane: str, key: str, submitted: float,
                  directory: str | None):
@@ -74,6 +74,7 @@ class Ticket:
         self.slots = 1
         self.workspace_base: str | None = None
         self.slot: int | None = None
+        self.ran_in: str | None = None  # the workspace (copy) its latest attempt started in, for the history
         self.disk_paths: list[str] = []
         self.submission = None
         self.attached = False  # submitted by `buildq run`: cancelled once nobody follows it
@@ -295,6 +296,7 @@ class Ticket:
         t.slots = t.slots if isinstance(t.slots, int) and not isinstance(t.slots, bool) and 1 <= t.slots <= commands.MAX_SLOTS else 1
         t.workspace_base = t.workspace_base if isinstance(t.workspace_base, str) and t.workspace_base and t.slots > 1 else None
         t.slots = t.slots if t.workspace_base else 1  # (a record with copies but no first one: none to choose)
+        t.ran_in = t.ran_in if isinstance(t.ran_in, str) and t.ran_in else None
         t.slot = t.slot if isinstance(t.slot, int) and not isinstance(t.slot, bool) and 1 <= t.slot <= t.slots else None
         t.observed_gap = t.observed_gap is True
         t.cap_killed = t.cap_killed is True

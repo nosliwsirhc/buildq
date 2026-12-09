@@ -976,6 +976,7 @@ class SchedulerMixin:
         t.start_rule, t.ended_rule = self.cfg.scale_mem_with_cores, None
         t.start_base, t.start_base_cores, t.start_rigid = t.mem_base, t.mem_cores, t.rigid
         t.workspace_group = lane.workspace_group if lane.exclusive else ""
+        t.ran_in = t.workspace
         t.group_lane = lane.name  # (the lane it really starts under: a reload may have removed t.lane)
         env_path = os.path.join(t.dir, "env.json")
         try:
@@ -1060,6 +1061,11 @@ class SchedulerMixin:
                 parallel[k] = commands.with_make_flags(rest, mine)
             if t.slots > 1 and lane.exclusive:
                 parallel["BUILDQ_SLOT"] = str(t.slot or 1)  # which copy of its workspace it has (offer_slot)
+                if t.workspace and t.workspace.startswith("target:"):
+                    # What it fills on disk is its copy's build folder, not the first copy's, for buildq top.
+                    copy_env = {**env, "CARGO_TARGET_DIR": t.workspace[len("target:"):]}
+                    t.write_dirs = commands.write_dirs_of(t.cwd, copy_env, t.argv)
+                    t.disk_paths = commands.disk_paths_of(t.cwd, copy_env, t.argv)
             common.write_json(os.path.join(t.dir, "parallel.json"), parallel)
             t.nice = None
             if self.runner.name == "direct":

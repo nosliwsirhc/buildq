@@ -1283,9 +1283,10 @@ class Daemon(GitHubMixin, SchedulerMixin):
         self.metrics.build({
             "id": t.id, "ended": round(t.ended or time.time()), "submitted": round(t.submitted), "key": t.key,
             "label": t.label[:200], "name": t.name, "lane": t.lane, "caller": t.caller,
-            "repo": (t.source or {}).get("repo") or t.workspace, "state": t.state, "exit": t.exit,
+            "repo": (t.source or {}).get("repo") or t.workspace_base or t.workspace, "state": t.state, "exit": t.exit,
             "from_ci": int(bool(t.from_ci)), "wall": round(wall + t.attempts_wall, 1), "waited": round(t.wait_total, 1),
-            "attempt_wall": round(wall, 1), "workspace": t.workspace,
+            # where it ran: a build with --slots that never started ran in no copy, so its first is shown
+            "attempt_wall": round(wall, 1), "workspace": t.ran_in or t.workspace_base or t.workspace,
             "start_plan": t.start_plan or None, "start_cores": t.start_cores or None, "outgrown_at": t.outgrown_at,
             "plan_base": t.start_base or None, "plan_cores": t.start_base_cores or None, "cold": int(bool(t.cold)),
             "breached_at": t.breached_at, "breaches": t.breaches, "start_rule": t.start_rule,
