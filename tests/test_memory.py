@@ -824,8 +824,11 @@ class MemoryWatch(DaemonCase):
         with open(os.path.join(root, "a.slice/x.service/memory.swap.current"), "w") as f:
             f.write(str(GIB))
         found, complete = machine.biggest_cgroups(root)
-        with open("/proc/self/comm") as f:
-            me = f.read().strip()
+        if sys.platform == "linux":
+            with open("/proc/self/comm") as f:
+                me = f.read().strip()
+        else:
+            me = ""
         self.assertTrue(complete)
         self.assertEqual(found, [(6 * GIB, GIB, "a.slice/x.service", me),
                                  (3584 * mib, 0, "b.slice", me),  # its process, found below it

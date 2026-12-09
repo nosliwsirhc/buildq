@@ -12,13 +12,14 @@ buildq list   [--all] [--json]                   # every ticket: queued, running
 buildq wait   TICKET [--timeout DURATION]        # block until it finishes; exit with its code
 buildq logs   TICKET [--follow] [--tail N]       # its output
 buildq cancel [--all] TICKET...                  # take it out of the queue, or stop it (--all: a shared one)
+buildq priority TICKET [N | --front | --before OTHER | --after OTHER] [--json]  # reorder a queued build
 buildq pause [REASON] / buildq resume            # start nothing new (running builds carry on), or go on
 buildq report [--since 7d] [--by command|lane|caller] [--json]   # what the history says
 buildq report --capacity [--hourly] [--since 7d]  # what builds waited for, and what sat idle meanwhile
 buildq top [--interval 2] [--once]                # a live view of the machine and each build, like btop
 buildq query ["SQL"] [--json]                     # a read-only query on the analytics (none: list the tables)
 buildq help agents                               # the page for coding agents
-buildq daemon start|stop|restart|reload|status|logs  # manage the daemon (systemd or standalone)
+buildq daemon start|stop|restart|reload|status|logs  # manage the daemon (systemd, launchd, or standalone)
 buildq ping                                      # check that the daemon answers
 ```
 

@@ -585,6 +585,134 @@ class Turns(DaemonCase):
         self.assertEqual((loaded.mem_wait_some, loaded.mem_high), (0.0, 0))
         loaded.row(self.now)
 
+    def test_thread_id_captured_and_persisted(self):
+        t = self.submit(env={"T3CODE_THREAD_ID": "thread-abc", "CLAUDE_CODE_SESSION_ID": "sess-1"}, caller="sess-1")
+        self.assertEqual(t.thread_id, "thread-abc")
+        self.assertEqual(t.caller, "sess-1")
+        row = self.daemon.ticket_row(t, self.now)
+        self.assertEqual(row["thread_id"], "thread-abc")
+        self.assertEqual(row["effective_priority"], self.daemon.weight(t))
+        with open(os.path.join(t.dir, "ticket.json")) as f:
+            record = json.load(f)
+        loaded = ticket.Ticket.from_record(record, t.dir)
+        self.assertEqual(loaded.thread_id, "thread-abc")
+
+    def test_reprioritize_queued_builds(self):
+        running = self.submit(cwd="/r0")
+        self.daemon.pause("hold queue", self.now)
+        a = self.submit(argv=["echo", "a"], cwd="/r1")
+        self.now += 1
+        b = self.submit(argv=["echo", "b"], cwd="/r2")
+        self.now += 1
+        c = self.submit(argv=["echo", "c"], cwd="/r3")
+        self.assertEqual([x.id for x in self.daemon.queue(self.now)], [a.id, b.id, c.id])
+
+        # Move c before b when all share priority 0 -> [a, c, b], noting sibling shift
+        ok, err, shift_info = self.daemon.reprioritize(c, self.now, before=b)
+        self.assertTrue(ok, err)
+        self.assertEqual([x.id for x in self.daemon.queue(self.now)], [a.id, c.id, b.id])
+        self.assertIn("raised 1 queued build", shift_info or "")
+
+        # Move b to front -> [b, a, c]; repeating is a no-op
+        ok, err, _ = self.daemon.reprioritize(b, self.now, front=True)
+        self.assertTrue(ok, err)
+        self.assertEqual([x.id for x in self.daemon.queue(self.now)], [b.id, a.id, c.id])
+        top_prio = b.priority
+        ok, err, _ = self.daemon.reprioritize(b, self.now, front=True)
+        self.assertTrue(ok, err)
+        self.assertEqual(b.priority, top_prio)
+
+        # Move b after c -> [a, c, b]
+        ok, err, _ = self.daemon.reprioritize(b, self.now, after=c)
+        self.assertTrue(ok, err)
+        self.assertEqual([x.id for x in self.daemon.queue(self.now)], [a.id, c.id, b.id])
+
+        # Explicit numeric priority
+        ok, err, _ = self.daemon.reprioritize(c, self.now, priority=500)
+        self.assertTrue(ok, err)
+        self.assertEqual(c.priority, 500)
+        self.assertEqual(self.daemon.queue(self.now)[0].id, c.id)
+
+        # Running builds cannot be reprioritized
+        ok, err, _ = self.daemon.reprioritize(running, self.now, front=True)
+        self.assertFalse(ok)
+        self.assertIn("only queued", err)
+
+        # Protected overdue build stays ahead of front with a note
+        a.submitted = self.now - self.daemon.cfg.starve_seconds - 10
+        ok, err, info = self.daemon.reprioritize(b, self.now, front=True)
+        self.assertTrue(ok, err)
+        self.assertEqual([x.id for x in self.daemon.queue(self.now)][:2], [a.id, b.id])
+        self.assertIsNotNone(info)
+
+        # Persisted on disk
+        with open(os.path.join(c.dir, "ticket.json")) as f:
+            self.assertEqual(json.load(f)["priority"], 500)
+
+        # Unreachable cross-lane slot reports priority limit instead of silently succeeding
+        high_lane = config.Lane("high", {"cores": 4, "priority": 200}, self.machine.mem_total, self.machine.ncpu)
+        self.daemon.cfg.lanes["high"] = high_lane
+        h1 = self.submit(argv=["echo", "h1"], cwd="/r4", lane="high")
+        h2 = self.submit(argv=["echo", "h2"], cwd="/r5", lane="high")
+        h1.priority = 900
+        h2.priority = 850
+        ok, err, clamp_info = self.daemon.reprioritize(b, self.now, before=h2)
+        self.assertTrue(ok, err)
+        self.assertIn("limit", clamp_info or "")
+
+    def test_launchd_handoff_respects_daemon_ownership(self):
+        target = "gui/501/io.buildq.daemon"
+        plist = "/Users/test/Library/LaunchAgents/io.buildq.daemon.plist"
+        not_loaded = subprocess.CompletedProcess(["launchctl"], 113, "", "Could not find service")
+        ok_proc = subprocess.CompletedProcess(["launchctl"], 0, "", "")
+
+        # Unloaded plist falls through to local stop instead of timing out on a hand-started daemon.
+        with mock.patch.object(client, "_launchctl", return_value=not_loaded) as lc, \
+                mock.patch.object(client, "_live_daemon_target", return_value=(42, 100, "pid")):
+            self.assertIsNone(client._daemon_via_launchd("stop", target, plist, "/s", "/s/sock", "/s/pid"))
+            lc.assert_called_once_with("print", target)
+
+        # Unloaded start stops a running non-launchd daemon before bootstrapping launchd.
+        calls = []
+
+        def fake_launchctl(*args):
+            calls.append(("launchctl", args))
+            return not_loaded if args[0] == "print" else ok_proc
+
+        def fake_stop(*_args):
+            calls.append(("stop_local",))
+            return 0
+
+        targets = iter([(42, 100, "pid"), None, (99, 200, "pid")])
+        with mock.patch.object(client, "_launchctl", side_effect=fake_launchctl), \
+                mock.patch.object(client, "_daemon_stop_local", side_effect=fake_stop), \
+                mock.patch.object(client, "_live_daemon_target", side_effect=lambda *_: next(targets)), \
+                mock.patch.object(client, "request", return_value={"type": "pong", "version": "0.3.0", "runner": "direct"}), \
+                redirect_stdout(io.StringIO()):
+            rc = client._daemon_via_launchd("start", target, plist, "/s", "/s/sock", "/s/pid")
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [
+            ("launchctl", ("print", target)),
+            ("stop_local",),
+            ("launchctl", ("bootstrap", "gui/501", plist)),
+        ])
+
+        # Loaded stop owned by launchd boots out the agent and reports stopped.
+        loaded_owned = subprocess.CompletedProcess(["launchctl"], 0, "service = {\n\tpid = 42\n}\n", "")
+        with mock.patch.object(client, "_launchctl", side_effect=[loaded_owned, ok_proc]) as lc, \
+                mock.patch.object(client, "_live_daemon_target", return_value=(42, 100, "pid")), \
+                mock.patch.object(machine, "pid_is_buildqd", return_value=False), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(client._daemon_via_launchd("stop", target, plist, "/s", "/s/sock", "/s/pid"), 0)
+            self.assertEqual(lc.call_args_list, [mock.call("print", target), mock.call("bootout", target)])
+
+        # Loaded stop with a different live daemon boots out launchd and falls through to local stop.
+        loaded_other = subprocess.CompletedProcess(["launchctl"], 0, "service = {\n\tpid = 77\n}\n", "")
+        with mock.patch.object(client, "_launchctl", side_effect=[loaded_other, ok_proc]) as lc, \
+                mock.patch.object(client, "_live_daemon_target", return_value=(42, 100, "pid")):
+            self.assertIsNone(client._daemon_via_launchd("stop", target, plist, "/s", "/s/sock", "/s/pid"))
+            self.assertEqual(lc.call_args_list, [mock.call("print", target), mock.call("bootout", target)])
+
     def test_a_signalled_or_timed_out_build_teaches_nothing(self):
         killed = self.submit()
         killed.measured = True
@@ -719,6 +847,7 @@ class FlockSlots(DaemonCase):
         self.daemon.scan_flock_slots(self.now + 5)
         self.assertFalse([t for t in self.daemon.tickets if t.startswith("flock:")])
 
+    @unittest.skipUnless(sys.platform == "linux", "flock holders are found through /proc/locks")
     def test_slots_with_the_same_name_in_different_places_are_different(self):
         self.slots(os.path.join(self.tmp.name, "*", "slot.lock"))
         holders = []
@@ -1458,7 +1587,7 @@ class ClientAndGuardHelpers(unittest.TestCase):
     def test_rustc_guard_stat_parser_handles_spaces_parens_and_newlines(self):
         with open(os.path.join(ROOT, "bin", "buildq-rustc-guard")) as f:
             script = f.read()
-        match = re.search(r"pid=\$\(awk '([^']+)' \"/proc/\$pid/stat\"", script)
+        match = re.search(r"parent_of\(\) \{ awk '([^']+)' \"/proc/\$1/stat\"", script)
         self.assertIsNotNone(match)
         awk_prog = match.group(1)
         with tempfile.TemporaryDirectory() as tmp:

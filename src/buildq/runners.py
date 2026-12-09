@@ -12,6 +12,7 @@ import shutil
 import signal
 import struct
 import subprocess
+import sys
 import termios
 import time
 
@@ -31,12 +32,15 @@ class Jobserver:
         if create:
             os.mkfifo(path, 0o600)
         self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        # macOS answers FIONREAD on a FIFO opened O_RDWR with 0; a read-only descriptor of the same
+        # FIFO (which never reads) counts the tokens in it.
+        self.count_fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK) if sys.platform == "darwin" else self.fd
         self.out = out  # tokens the daemon has put into circulation
         self.used = False
 
     def free(self) -> int:
         try:
-            return struct.unpack("i", fcntl.ioctl(self.fd, termios.FIONREAD, b"\0\0\0\0"))[0]
+            return struct.unpack("i", fcntl.ioctl(self.count_fd, termios.FIONREAD, b"\0\0\0\0"))[0]
         except OSError:
             return 0
 
@@ -59,10 +63,11 @@ class Jobserver:
             self.used = True  # something took a token: this build speaks the protocol
 
     def close(self) -> None:
-        try:
-            os.close(self.fd)
-        except OSError:
-            pass
+        for fd in {self.fd, self.count_fd}:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 # --------------------------------------------------------------------------------------------
@@ -150,6 +155,15 @@ def lane_nice(lane: Lane) -> int | None:
 
 # --------------------------------------------------------------------------------------------
 # Running builds: systemd user services, direct cgroup v2, or plain Linux processes
+
+
+def linux_only_runner(name: str) -> str | None:
+    """Why runner `name` can't run on this OS, or None if it can. systemd and cgroup need Linux
+    cgroups; macOS has neither, so only the direct runner runs there."""
+    if sys.platform == "darwin" and name in ("systemd", "cgroup"):
+        return (f"runner = \"{name}\" needs Linux (systemd user services and cgroup v2); on macOS "
+                "buildq runs builds with runner = \"direct\" (what runner = \"auto\" picks there)")
+    return None
 
 
 class SystemdRunner:
@@ -780,12 +794,13 @@ class CgroupRunner:
 
 
 class DirectRunner:
-    """Pure-Linux runner requiring neither systemd nor cgroup delegation.
+    """Runner requiring neither systemd nor cgroup delegation (any Linux, and macOS).
 
     Each build runs under a subreaper supervisor in its own session, measured via /proc
     (smaps_rollup PSS + monotonic process-tree CPU), paused via SIGSTOP/SIGCONT, capped at its
     lane's MemoryMax by the daemon watchdog, and cleaned up across both its process tree and
-    BUILDQ_JOB-tagged strays."""
+    BUILDQ_JOB-tagged strays. On macOS the measurements come from libproc and there is no
+    subreaper: a process that leaves the build's tree is still found by its BUILDQ_JOB tag."""
 
     name = "direct"
     can_freeze = True

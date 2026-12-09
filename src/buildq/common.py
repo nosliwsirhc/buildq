@@ -18,7 +18,7 @@ import threading
 import time
 from concurrent.futures import Future
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 KIB, MIB, GIB = 1 << 10, 1 << 20, 1 << 30
 UID = os.getuid()
 FINISHED = ("succeeded", "failed", "cancelled", "lost")
@@ -142,7 +142,10 @@ def runtime_dir(state_dir: str | None = None) -> str:
     On non-systemd hosts, always uses the session-independent <state_dir>/run (or /tmp/buildq-<uid>
     if <state_dir>/run/buildq.sock would exceed Linux's 108-byte AF_UNIX limit) so boot-time init
     services and interactive login shells (including elogind/pam_rundir sessions) always agree on
-    the same socket path and never lose it on logout.
+    the same socket path and never lose it on logout. macOS takes the non-systemd path too: its
+    $TMPDIR (/var/folders/...) is long and cleaned, and a LaunchAgent and a login shell needn't see
+    the same $XDG_RUNTIME_DIR, so neither decides it; the length check (100 bytes) also keeps under
+    Darwin's 104-byte sun_path.
     """
     if has_systemd_user():
         xdg = os.environ.get("XDG_RUNTIME_DIR")
@@ -290,6 +293,8 @@ def default_log_file(state: str | None = None) -> str:
 
 def has_systemd_user() -> bool:
     """Fast check for whether this machine runs systemd with systemctl installed."""
+    if sys.platform == "darwin":
+        return False
     return os.path.isdir("/run/systemd/system") and bool(shutil.which("systemctl"))
 
 
@@ -404,6 +409,11 @@ def write_json(path: str, data) -> None:
         raise
 
 
+def thread_id(value) -> str | None:
+    """Normalize an agent thread identifier (for example T3CODE_THREAD_ID), or return None."""
+    return value.strip()[:200] or None if isinstance(value, str) else None
+
+
 def read_json(path: str):
     try:
         with open(path) as f:
@@ -412,14 +422,24 @@ def read_json(path: str):
         return None
 
 
-def peer_cred(sock: socket.socket) -> tuple[int, int] | None:
-    """(pid, uid) of the process at the other end of a Unix socket, or None."""
+def peer_credentials(sock: socket.socket) -> tuple[int, int, int] | None:
+    """(pid, uid, gid) of the process at the other end of a Unix socket, from the kernel, or None:
+    SO_PEERCRED on Linux, LOCAL_PEERPID + LOCAL_PEERCRED on macOS."""
+    if sys.platform == "darwin":
+        from . import _darwin
+        return _darwin.peer_cred(sock)
     try:
-        pid, uid, _gid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
-                                                             struct.calcsize("3i")))
-        return pid, uid
+        pid, uid, gid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                                            struct.calcsize("3i")))
+        return pid, uid, gid
     except (OSError, AttributeError):
         return None
+
+
+def peer_cred(sock: socket.socket) -> tuple[int, int] | None:
+    """(pid, uid) of the process at the other end of a Unix socket, or None."""
+    cred = peer_credentials(sock)
+    return (cred[0], cred[1]) if cred is not None else None
 
 
 # --------------------------------------------------------------------------------------------

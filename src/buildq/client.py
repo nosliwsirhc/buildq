@@ -14,10 +14,10 @@ import os
 import re
 import select
 import shlex
+import shutil
 import signal
 import socket
 import stat
-import struct
 import subprocess
 import sys
 import time
@@ -142,8 +142,10 @@ def connect(timeout: float, socket_timeout: float = 5) -> Channel | None:
         sock.settimeout(socket_timeout)
         try:
             sock.connect(socket_path())
-            uid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
-                                                      struct.calcsize("3i")))[1]
+            cred = common.peer_cred(sock)
+            if cred is None:
+                raise OSError("can't read the socket's peer credentials")
+            uid = cred[1]
             if uid != os.getuid():
                 sock.close()
                 note(f"refusing {socket_path()}: it belongs to uid {uid}, not to this user")
@@ -1292,6 +1294,41 @@ def cmd_cancel(args) -> int:
     return status
 
 
+def cmd_priority(args) -> int:
+    has_flag = args.set_priority is not None or args.front or args.before is not None or args.after is not None
+    if args.priority is not None and has_flag:
+        note("pass either a priority number or one of --set, --front, --before, --after")
+        return 2
+    if args.priority is None and not has_flag:
+        note("specify a priority number or one of --set, --front, --before, --after")
+        return 2
+    msg: dict = {"op": "priority", "ticket": args.ticket}
+    value = args.set_priority if args.set_priority is not None else args.priority
+    if value is not None:
+        msg["priority"] = value
+    elif args.front:
+        msg["front"] = True
+    elif args.before is not None:
+        msg["before"] = args.before
+    else:
+        msg["after"] = args.after
+    reply = request(msg)
+    if reply is None:
+        return unreachable()
+    if reply.get("type") != "ticket":
+        note(reply.get("error", f"couldn't reprioritize {args.ticket}"))
+        return 1
+    if args.json:
+        print(json.dumps(reply, indent=2))
+        return 0
+    pos = reply.get("ahead")
+    place = f", #{pos + 1} in queue" if isinstance(pos, int) else ""
+    print(f"priority {reply['priority']}{place} for {reply['id']}: {title(reply)}")
+    if reply.get("note"):
+        note(reply["note"])
+    return 0
+
+
 def cmd_status(args) -> int:
     if getattr(args, "retry_statuses", False):
         reply = request({"op": "retry_statuses"})
@@ -1676,17 +1713,20 @@ _SUPERVISOR_COMMS = frozenset(name[:15] for name in ("runsv", "s6-supervise", "s
 
 
 def _socket_peer_daemon(sock_path: str) -> tuple[int, int] | None:
-    """Ask the kernel (`SO_PEERCRED`) for `(pid, start)` of the same-UID buildqd on `sock_path`."""
+    """Ask the kernel (`SO_PEERCRED`, or macOS's LOCAL_PEERPID/LOCAL_PEERCRED) for `(pid, start)`
+    of the same-UID buildqd on `sock_path`."""
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(1.0)
     try:
         sock.connect(sock_path)
-        pid, uid, _gid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
-                                                             struct.calcsize("3i")))
+        cred = common.peer_cred(sock)
     except OSError:
         return None
     finally:
         sock.close()
+    if cred is None:
+        return None
+    pid, uid = cred
     if uid != os.getuid() or not machine.pid_is_buildqd(pid):
         return None
     ident = machine.proc_identity(pid)
@@ -1861,6 +1901,100 @@ def _daemon_stop_local(sdir: str, sock: str, pid_file: str) -> int:
     return 1
 
 
+LAUNCH_AGENT_LABEL = "io.buildq.daemon"
+
+
+def _launch_agent() -> tuple[str, str] | None:
+    """macOS: (launchd service target, plist path) of buildq's user LaunchAgent when one is installed
+    (~/Library/LaunchAgents/io.buildq.daemon.plist, from init/launchd/), unless BUILDQ_* settings
+    point this client at another daemon."""
+    if sys.platform != "darwin":
+        return None
+    if any(os.environ.get(k) for k in ("BUILDQ_SOCKET", "BUILDQ_STATE_DIR", "BUILDQ_CONFIG", "BUILDQ_RUNNER")):
+        return None
+    plist = os.path.expanduser(f"~/Library/LaunchAgents/{LAUNCH_AGENT_LABEL}.plist")
+    if not os.path.isfile(plist) or not shutil.which("launchctl"):
+        return None
+    return f"gui/{os.getuid()}/{LAUNCH_AGENT_LABEL}", plist
+
+
+def _launchctl(*args: str) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(["launchctl", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        return subprocess.CompletedProcess(["launchctl", *args], 1, "", str(e))
+
+
+_LAUNCHCTL_PID_RE = re.compile(r"^\s*pid\s*=\s*(\d+)\s*$", re.MULTILINE)
+
+
+def _launchctl_pid(output: str) -> int | None:
+    match = _LAUNCHCTL_PID_RE.search(output)
+    return int(match.group(1)) if match else None
+
+
+def _daemon_via_launchd(action: str, target: str, plist: str, sdir: str, sock: str, pid_file: str) -> int | None:
+    """start/stop/restart through launchd, which owns a LaunchAgent's daemon (a daemon started beside
+    it would race it for the socket). None: fall through to local handling."""
+    if action not in ("start", "stop", "restart"):
+        return None
+    domain = target.rsplit("/", 1)[0]
+    info = _launchctl("print", target)
+    loaded = info.returncode == 0
+    launchd_pid = _launchctl_pid(info.stdout) if loaded else None
+    before = _live_daemon_target(sock, pid_file)
+    owned_by_launchd = loaded and before is not None and launchd_pid == before[0]
+    if action == "stop":
+        if not loaded:
+            return None
+        out = _launchctl("bootout", target)
+        if out.returncode != 0:
+            note(f"launchctl bootout {target} failed: {(out.stderr or out.stdout).strip()}")
+            return 1
+        if before is not None and not owned_by_launchd:
+            return None
+        deadline = time.monotonic() + 15.0
+        while before is not None and machine.pid_is_buildqd(before[0], before[1]) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if before is not None and machine.pid_is_buildqd(before[0], before[1]):
+            note(f"buildqd (pid {before[0]}) didn't stop within 15s")
+            return 1
+        print(f"buildqd stopped (LaunchAgent {LAUNCH_AGENT_LABEL} unloaded; `buildq daemon start` loads it again)")
+        return 0
+    if before is not None and not owned_by_launchd:
+        rc = _daemon_stop_local(sdir, sock, pid_file)
+        if rc != 0:
+            return rc
+        before = _live_daemon_target(sock, pid_file)
+        if before is not None:
+            note(f"buildqd (pid {before[0]}) is still running outside launchd; stop it first")
+            return 1
+    if not loaded:
+        out = _launchctl("bootstrap", domain, plist)
+        if out.returncode != 0:
+            note(f"launchctl bootstrap {domain} {plist} failed: {(out.stderr or out.stdout).strip()}")
+            return 1
+    elif action == "restart":
+        out = _launchctl("kickstart", "-k", target)
+        if out.returncode != 0:
+            note(f"launchctl kickstart -k {target} failed: {(out.stderr or out.stdout).strip()}")
+            return 1
+    elif before is None:
+        _launchctl("kickstart", target)  # loaded but not running (it stopped cleanly): run it now
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        reply = request({"op": "ping"}, timeout=1.0)
+        now = _live_daemon_target(sock, pid_file) if reply and reply.get("type") == "pong" else None
+        if now is not None and (action != "restart" or before is None or now[:2] != before[:2]):
+            print(f"buildqd {reply.get('version')} ({reply.get('runner')} runner, pid {now[0]}) "
+                  f"{'restarted' if action == 'restart' else 'running'} under launchd ({LAUNCH_AGENT_LABEL}) at {sock}")
+            return 0
+        time.sleep(0.15)
+    note(f"buildqd didn't answer at {sock} after launchctl {action} (see {common.default_log_file(sdir)})")
+    return 1
+
+
 def cmd_daemon(args) -> int:
     action = args.action
     if _use_systemd_unit():
@@ -1880,6 +2014,12 @@ def cmd_daemon(args) -> int:
     cfg = common.default_config()
     pid_file = common.default_pid_file(sdir)
     log_file = common.default_log_file(sdir)
+
+    agent = _launch_agent()
+    if agent is not None:
+        handled = _daemon_via_launchd(action, agent[0], agent[1], sdir, sock, pid_file)
+        if handled is not None:
+            return handled
 
     if action == "start":
         return _daemon_start_local(sdir, sock, cfg, pid_file, log_file)
@@ -2042,6 +2182,17 @@ def _main(argv=None) -> int:
     cancel.add_argument("tickets", nargs="+")
     cancel.add_argument("--all", action="store_true",
                         help="stop a build even though other submissions of the same build wait for it")
+    prio = sub.add_parser("priority", help="change the priority or queue position of a queued build")
+    prio.add_argument("ticket")
+    prio_mode = prio.add_mutually_exclusive_group()
+    prio_mode.add_argument("--set", dest="set_priority", type=int, metavar="N",
+                           help="set ticket priority (-1000..1000); higher runs first")
+    prio_mode.add_argument("--front", action="store_true",
+                           help="move ahead of other queued builds in its priority tier")
+    prio_mode.add_argument("--before", metavar="TICKET", help="move immediately before another queued build")
+    prio_mode.add_argument("--after", metavar="TICKET", help="move immediately after another queued build")
+    prio.add_argument("priority", nargs="?", type=int, help="new priority (-1000..1000); higher runs first")
+    prio.add_argument("--json", action="store_true")
     pause = sub.add_parser("pause", help="start nothing new until `buildq resume`; running builds carry on")
     pause.add_argument("reason", nargs="*", help="why, for everyone who sees the queue waiting")
     sub.add_parser("resume", help="start queued builds again")
@@ -2086,7 +2237,7 @@ def _main(argv=None) -> int:
     source.add_argument("directory")
     args = parser.parse_args(argv)
     handlers = {"submit": cmd_submit, "run": cmd_run, "status": cmd_status, "list": cmd_list, "wait": cmd_wait,
-                "logs": cmd_logs, "cancel": cmd_cancel, "pause": cmd_pause, "resume": cmd_resume,
+                "logs": cmd_logs, "cancel": cmd_cancel, "priority": cmd_priority, "pause": cmd_pause, "resume": cmd_resume,
                 "report": cmd_report, "help": cmd_help, "daemon": cmd_daemon, "ping": cmd_ping,
                 "update": _cmd_update, "source": cmd_source, "query": cmd_query, "top": _cmd_top}
     return handlers[args.cmd](args)

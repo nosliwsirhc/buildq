@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<!--
+  macOS user LaunchAgent for buildqd: starts it at login and again if it crashes.
+
+  launchd doesn't expand ~ or $HOME, so replace every /Users/YOU below with your home directory
+  (and ~/.local/bin if you installed with another PREFIX), then:
+
+    cp init/launchd/io.buildq.daemon.plist ~/Library/LaunchAgents/
+    buildq daemon stop      # stop a daemon `buildq daemon start` started, if one runs
+    buildq daemon start     # loads the agent (launchctl bootstrap gui/$(id -u) ...)
+
+  While this file is in ~/Library/LaunchAgents, `buildq daemon start|stop|restart` go through
+  launchctl (stop unloads the agent until the next start or login); status, reload and logs work
+  as usual. To remove it: `buildq daemon stop`, then delete the file.
+
+  KeepAlive restarts buildqd only after a crash, not after a clean stop. ProcessType is Standard
+  because builds inherit it: Background would throttle their CPU and disk.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.buildq.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/YOU/.local/bin/buildqd</string>
+    <string>--pid-file</string>
+    <string>/Users/YOU/.local/state/buildq/buildqd.pid</string>
+    <string>--log-file</string>
+    <string>/Users/YOU/.local/state/buildq/buildqd.log</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>ProcessType</key>
+  <string>Standard</string>
+  <key>StandardOutPath</key>
+  <string>/dev/null</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOU/.local/state/buildq/buildqd.launchd.log</string>
+</dict>
+</plist>

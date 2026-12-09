@@ -30,6 +30,7 @@ your tool call's time limit.
     buildq logs "$T" --tail 100                  # the end of its output (--follow to stream)
     buildq status "$T"                           # state, wait reason, cores, memory, estimate
     buildq cancel "$T"
+    buildq priority "$T" --front                 # or N (-1000..1000), --before OTHER, --after OTHER
 
 - Claude Code: run `buildq wait "$T"` as a background command, and you are told when it ends.
 - A `buildq run` belongs to whoever called it. If that call is interrupted, killed or timed out,

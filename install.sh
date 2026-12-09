@@ -151,6 +151,13 @@ normpath() {
   printf '%s' "$_np"
 }
 
+# `mv` that renames onto a symlink to a directory instead of moving into it: GNU spells it -T,
+# macOS and the BSDs -h.
+case $(uname -s 2>/dev/null) in
+  Darwin|*BSD|DragonFly) mv_onto=-h ;;
+  *) mv_onto=-T ;;
+esac
+
 have_systemd() {
   command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1
 }
@@ -223,12 +230,15 @@ detect_runner_mode() {
 
 check_os_compatible() {
   _os=$(uname -s 2>/dev/null || printf unknown)
+  if [ "$_os" = "Darwin" ]; then
+    # macOS: builds run under the direct runner, measured through libproc (no /proc or cgroups).
+    distro_name="macOS $(sw_vers -productVersion 2>/dev/null || uname -r)"
+    env_tags=""
+    say "detected $distro_name — direct runner (no systemd or cgroups on macOS)"
+    return 0
+  fi
   if [ "$_os" != "Linux" ]; then
     case $_os in
-      Darwin)
-        say "buildq only runs on Linux (detected macOS)."
-        say "It relies on Linux's /proc and cgroups to measure and limit builds."
-        ;;
       MINGW*|MSYS*|CYGWIN*)
         say "buildq only runs on Linux (detected $_os)."
         say "On Windows, install buildq inside a WSL2 Linux distribution instead."
@@ -595,7 +605,7 @@ check_dependencies() {
     esac
   fi
 
-  if ! command -v flock >/dev/null 2>&1; then
+  if ! command -v flock >/dev/null 2>&1 && [ "$(uname -s 2>/dev/null)" != Darwin ]; then
     missing_deps=${missing_deps:+$missing_deps }flock
     missing_desc=${missing_desc:+$missing_desc, }"flock (util-linux)"
   fi
@@ -763,11 +773,27 @@ has_real_tool() {
 
 # Serialize concurrent installs/uninstalls against the same physical prefix directory inode
 # (consistent across symlinked prefix spellings and regardless of XDG_RUNTIME_DIR).
+# lock_fd FD [-n]: flock(2) an open descriptor of this shell, with flock(1) or, where there is none
+# (macOS), with Python's fcntl.flock. The lock belongs to the open file, which this shell keeps
+# open, so it outlives the Python process exactly as it outlives flock(1).
+lock_fd() {
+  if command -v flock >/dev/null 2>&1; then
+    flock ${2:-} "$1"
+  elif [ -n "${python:-}" ]; then
+    "$python" -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | (fcntl.LOCK_NB if sys.argv[2:] == ["-n"] else 0))' "$@"
+  else
+    return 1
+  fi
+}
+
 acquire_lock() {
-  command -v flock >/dev/null 2>&1 || { say "flock is required to serialize installs against $prefix"; exit 1; }
+  if ! command -v flock >/dev/null 2>&1 && [ -z "${python:-}" ]; then
+    find_python >/dev/null 2>&1 || true
+  fi
+  command -v flock >/dev/null 2>&1 || [ -n "${python:-}" ] || { say "flock is required to serialize installs against $prefix"; exit 1; }
   mkdir -p "$prefix"
   exec 9<"$prefix"
-  flock 9 || { say "couldn't lock $prefix for install"; exit 1; }
+  lock_fd 9 || { say "couldn't lock $prefix for install"; exit 1; }
 }
 
 # Sets or clears build.rustc-wrapper in a cargo configuration, leaving everything else alone.
@@ -823,7 +849,7 @@ mono_cs() {
 daemon_lock_held() {
   _lock=$state_dir/buildqd.lock
   [ -f "$_lock" ] || return 1
-  if (exec 8<"$_lock" && flock -n 8) 2>/dev/null; then
+  if (exec 8<"$_lock" && lock_fd 8 -n) 2>/dev/null; then
     return 1
   fi
   return 0
@@ -961,6 +987,10 @@ if [ "$do_uninstall" = yes ]; then
   rm -f "$unitdir/buildq.slice.d/40-buildq-oomd.conf" "$unitdir/buildq.slice.d/60-buildq-oomd.conf" \
         "$unitdir/buildq.slice.d/50-buildq-memory.conf"
   have_systemd && systemctl --user daemon-reload
+  _launch_plist="$HOME/Library/LaunchAgents/io.buildq.daemon.plist"
+  if [ "$(uname -s 2>/dev/null)" = Darwin ] && [ -e "$_launch_plist" ]; then
+    say "note: kept LaunchAgent $_launch_plist; remove it so launchd stops referencing the deleted buildqd."
+  fi
   say "removed. Kept $confdir and ${XDG_STATE_HOME:-$HOME/.local/state}/buildq; delete them by hand if you like."
   exit 0
 fi
@@ -1042,7 +1072,7 @@ cleanup() {
   if [ "$publishing" = yes ]; then
     if [ "$had_current" = yes ]; then
       ln -sfn "$prev_current" "$libdir/current.rollback.$$" 2>/dev/null &&
-        mv -Tf "$libdir/current.rollback.$$" "$libdir/current" 2>/dev/null ||
+        mv "$mv_onto" -f "$libdir/current.rollback.$$" "$libdir/current" 2>/dev/null ||
         rm -f "$libdir/current.rollback.$$" 2>/dev/null || true
     else
       rm -f "$libdir/current" 2>/dev/null || true
@@ -1051,7 +1081,7 @@ cleanup() {
       for _prog in buildq buildqd buildq-shim buildq-rustc-guard; do
         if [ -L "$staged/prev-bin/$_prog" ] || [ -e "$staged/prev-bin/$_prog" ]; then
           cp -a "$staged/prev-bin/$_prog" "$bindir/$_prog.rollback.$$" 2>/dev/null &&
-            mv -Tf "$bindir/$_prog.rollback.$$" "$bindir/$_prog" 2>/dev/null ||
+            mv "$mv_onto" -f "$bindir/$_prog.rollback.$$" "$bindir/$_prog" 2>/dev/null ||
             rm -f "$bindir/$_prog.rollback.$$" 2>/dev/null || true
         else
           rm -f "$bindir/$_prog" 2>/dev/null || true
@@ -1131,11 +1161,11 @@ for _prog in buildq buildqd buildq-shim buildq-rustc-guard; do
   fi
 done
 publishing=yes
-mv -Tf "$libdir/current.new.$$" "$libdir/current"
-mv -Tf "$bindir/buildq.new.$$" "$bindir/buildq"
-mv -Tf "$bindir/buildqd.new.$$" "$bindir/buildqd"
-mv -Tf "$bindir/buildq-shim.new.$$" "$bindir/buildq-shim"
-mv -Tf "$bindir/buildq-rustc-guard.new.$$" "$bindir/buildq-rustc-guard"
+mv "$mv_onto" -f "$libdir/current.new.$$" "$libdir/current"
+mv "$mv_onto" -f "$bindir/buildq.new.$$" "$bindir/buildq"
+mv "$mv_onto" -f "$bindir/buildqd.new.$$" "$bindir/buildqd"
+mv "$mv_onto" -f "$bindir/buildq-shim.new.$$" "$bindir/buildq-shim"
+mv "$mv_onto" -f "$bindir/buildq-rustc-guard.new.$$" "$bindir/buildq-rustc-guard"
 publishing=no
 say "installed buildq, buildqd, buildq-shim and buildq-rustc-guard in $bindir (Python $python_found_ver: $python)"
 

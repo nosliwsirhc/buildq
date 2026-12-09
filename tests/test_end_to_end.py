@@ -620,9 +620,10 @@ class Enforcement(Harness):
         guard = os.path.join(ROOT, "bin", "buildq-rustc-guard")
         env = {k: v for k, v in self.env.items() if k not in ("CI", "GITHUB_ACTIONS")}
         env["XDG_CONFIG_HOME"] = self.tmp.name  # no guard.env
-        with open("/proc/self/cgroup") as f:
-            if "/buildq.slice/" in f.read():  # the guard passes every compile inside a queued build
-                self.skipTest("the suite runs inside a buildq build, where the guard refuses nothing")
+        if sys.platform == "linux":
+            with open("/proc/self/cgroup") as f:
+                if "/buildq.slice/" in f.read():  # the guard passes every compile inside a queued build
+                    self.skipTest("the suite runs inside a buildq build, where the guard refuses nothing")
 
         def compile_(extra_env=None, *args):
             return subprocess.run([guard, rustc, *(args or ("--crate-name", "demo", "src/lib.rs"))],
@@ -642,6 +643,8 @@ class Enforcement(Harness):
         with open(os.path.join(self.tmp.name, "buildq", "guard.env"), "w") as f:
             f.write('RUN_WITH="~/bin/heavy"\n')
         self.assertIn("    ~/bin/heavy cargo ...", compile_().stderr)  # the machine's wrapper
+        if sys.platform != "linux":
+            return  # (macOS's framework Python renames its process image, so a symlink can't pose as rust-analyzer)
         # Ancestor walk passes through intermediate process names containing spaces and parentheses.
         ra = os.path.join(self.tmp.name, "rust-analyzer")
         mid = os.path.join(self.tmp.name, "my (helper) proc")
@@ -660,6 +663,8 @@ class AbandonedBuilds(Harness):
     def config(self):
         return CONFIG.replace("unwatched_seconds = 3", "unwatched_seconds = 3\nabandoned_seconds = 2")
 
+    @unittest.skipUnless(sys.platform == "linux", "macOS names a process after its executable's real file, "
+                         "so a symlinked Python can't pose as an agent")
     def test_a_build_whose_agent_session_ended_is_cancelled_and_says_why(self):
         self.assertEqual(self.q("pause", "nothing starts").returncode, 0)  # so builds stay queued
         fake = os.path.join(self.tmp.name, "claude")  # a process named as an agent session is

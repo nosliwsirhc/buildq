@@ -51,6 +51,20 @@ class SchedulerMixin:
 
     # ---- the ticket index
 
+    def priority_tier(self, t: Ticket, now: float) -> tuple:
+        """Ordering band above manual/lane priority (overdue and CI-deadline protections)."""
+        lane = self.cfg.lanes.get(t.lane)
+        passes = bool(lane and lane.may_pass_held)
+        starving = self.starving(t, now) and not passes
+        queued_time = t.wait_total + max(0.0, now - (t.queued_at or t.submitted))  # (its queued time, not its runs)
+        overdue = (self.cfg.ci_first and not passes and not self.yielding(t, now)
+                   and (queued_time >= 3 * self.cfg.starve_seconds or t.requeues > t.ci_stops))
+        room_ready = (t.from_ci and not passes and t.id in self.room_made
+                      and now - self.room_made[t.id] < self.ROOM_PAUSE)
+        due = self.ci_due(t, now) or room_ready
+        long = overdue and not t.from_ci and queued_time >= CI_LONG_WAITS * self.cfg.starve_seconds
+        return (not long, not due, t.submitted if due else 0.0, not overdue, not starving)
+
     def queue(self, now: float | None = None) -> list[Ticket]:
         """Queued tickets in the order they get a turn: any that has waited starve_seconds (or, with
         ci_first, comes from a CI job) first, then the higher priority (the lane's plus the ticket's
@@ -71,32 +85,10 @@ class SchedulerMixin:
         def tier(t: Ticket):
             lane = self.cfg.lanes.get(t.lane)
             passes = bool(lane and lane.may_pass_held)
-            # A build that has waited starve_seconds goes ahead of everything else, or a stream of
-            # quicker or higher builds could keep it waiting for ever. With ci_first a CI job's build
-            # counts so at once, and any build that has waited much longer (in the queue, not its
-            # running time) or was stopped to free memory goes before it: a session's, or a CI job's
-            # that higher-lane CI builds keep passing.
-            starving = self.starving(t, now) and not passes
-            queued_time = t.wait_total + max(0.0, now - (t.queued_at or t.submitted))  # (its queued time, not its runs)
-            overdue = (self.cfg.ci_first and not passes and not self.yielding(t, now)
-                       and (queued_time >= 3 * self.cfg.starve_seconds or t.requeues > t.ci_stops))
-            # A CI job's build goes before the others at its priority, and one that has waited out its
-            # turn before newer ones, or a stream of quicker CI builds could keep it waiting past its
-            # job's time limit. Not among overdue builds (they go in the plain order, or a backlog of
-            # CI builds could keep an overdue session's build waiting), nor in a lane that passes held
-            # room (it gets no head start there).
+            band = self.priority_tier(t, now)
+            overdue = not band[3]
             first = self.cfg.ci_first and t.from_ci and not passes and not overdue
-            # A CI job's build near its job's time limit (or one we just stopped running builds to
-            # make room for) goes before all of them, the oldest first (the nearest to its limit,
-            # whatever its lane); a build that has waited CI_LONG_WAITS times starve_seconds (two
-            # hours here) goes before even that, so a stream of CI jobs can't keep it waiting for
-            # ever, while a release's steps still go first in any likely queue.
-            room_ready = (t.from_ci and not passes and t.id in self.room_made
-                          and now - self.room_made[t.id] < self.ROOM_PAUSE)
-            due = self.ci_due(t, now) or room_ready
-            long = overdue and not t.from_ci and queued_time >= CI_LONG_WAITS * self.cfg.starve_seconds
-            return (not long, not due, t.submitted if due else 0.0, not overdue, not starving, -self.weight(t),
-                    not first, not (first and self.waited_out(t, now)))
+            return (*band, -self.weight(t), not first, not (first and self.waited_out(t, now)))
 
         queued = [t for t in self.tickets.values() if t.state == "queued"]
         tiers = {t.id: tier(t) for t in queued}
