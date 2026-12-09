@@ -1292,6 +1292,41 @@ def cmd_cancel(args) -> int:
     return status
 
 
+def cmd_priority(args) -> int:
+    has_flag = args.set_priority is not None or args.front or args.before is not None or args.after is not None
+    if args.priority is not None and has_flag:
+        note("pass either a priority number or one of --set, --front, --before, --after")
+        return 2
+    if args.priority is None and not has_flag:
+        note("specify a priority number or one of --set, --front, --before, --after")
+        return 2
+    msg: dict = {"op": "priority", "ticket": args.ticket}
+    value = args.set_priority if args.set_priority is not None else args.priority
+    if value is not None:
+        msg["priority"] = value
+    elif args.front:
+        msg["front"] = True
+    elif args.before is not None:
+        msg["before"] = args.before
+    else:
+        msg["after"] = args.after
+    reply = request(msg)
+    if reply is None:
+        return unreachable()
+    if reply.get("type") != "ticket":
+        note(reply.get("error", f"couldn't reprioritize {args.ticket}"))
+        return 1
+    if args.json:
+        print(json.dumps(reply, indent=2))
+        return 0
+    pos = reply.get("ahead")
+    place = f", #{pos + 1} in queue" if isinstance(pos, int) else ""
+    print(f"priority {reply['priority']}{place} for {reply['id']}: {title(reply)}")
+    if reply.get("note"):
+        note(reply["note"])
+    return 0
+
+
 def cmd_status(args) -> int:
     if getattr(args, "retry_statuses", False):
         reply = request({"op": "retry_statuses"})
@@ -2042,6 +2077,17 @@ def _main(argv=None) -> int:
     cancel.add_argument("tickets", nargs="+")
     cancel.add_argument("--all", action="store_true",
                         help="stop a build even though other submissions of the same build wait for it")
+    prio = sub.add_parser("priority", help="change the priority or queue position of a queued build")
+    prio.add_argument("ticket")
+    prio_mode = prio.add_mutually_exclusive_group()
+    prio_mode.add_argument("--set", dest="set_priority", type=int, metavar="N",
+                           help="set ticket priority (-1000..1000); higher runs first")
+    prio_mode.add_argument("--front", action="store_true",
+                           help="move ahead of other queued builds in its priority tier")
+    prio_mode.add_argument("--before", metavar="TICKET", help="move immediately before another queued build")
+    prio_mode.add_argument("--after", metavar="TICKET", help="move immediately after another queued build")
+    prio.add_argument("priority", nargs="?", type=int, help="new priority (-1000..1000); higher runs first")
+    prio.add_argument("--json", action="store_true")
     pause = sub.add_parser("pause", help="start nothing new until `buildq resume`; running builds carry on")
     pause.add_argument("reason", nargs="*", help="why, for everyone who sees the queue waiting")
     sub.add_parser("resume", help="start queued builds again")
@@ -2086,7 +2132,7 @@ def _main(argv=None) -> int:
     source.add_argument("directory")
     args = parser.parse_args(argv)
     handlers = {"submit": cmd_submit, "run": cmd_run, "status": cmd_status, "list": cmd_list, "wait": cmd_wait,
-                "logs": cmd_logs, "cancel": cmd_cancel, "pause": cmd_pause, "resume": cmd_resume,
+                "logs": cmd_logs, "cancel": cmd_cancel, "priority": cmd_priority, "pause": cmd_pause, "resume": cmd_resume,
                 "report": cmd_report, "help": cmd_help, "daemon": cmd_daemon, "ping": cmd_ping,
                 "update": _cmd_update, "source": cmd_source, "query": cmd_query, "top": _cmd_top}
     return handlers[args.cmd](args)

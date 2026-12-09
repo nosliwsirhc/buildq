@@ -585,6 +585,69 @@ class Turns(DaemonCase):
         self.assertEqual((loaded.mem_wait_some, loaded.mem_high), (0.0, 0))
         loaded.row(self.now)
 
+    def test_thread_id_captured_and_persisted(self):
+        t = self.submit(env={"T3CODE_THREAD_ID": "thread-abc", "CLAUDE_CODE_SESSION_ID": "sess-1"}, caller="sess-1")
+        self.assertEqual(t.thread_id, "thread-abc")
+        self.assertEqual(t.caller, "sess-1")
+        row = self.daemon.ticket_row(t, self.now)
+        self.assertEqual(row["thread_id"], "thread-abc")
+        self.assertEqual(row["effective_priority"], self.daemon.weight(t))
+        with open(os.path.join(t.dir, "ticket.json")) as f:
+            record = json.load(f)
+        loaded = ticket.Ticket.from_record(record, t.dir)
+        self.assertEqual(loaded.thread_id, "thread-abc")
+
+    def test_reprioritize_queued_builds(self):
+        running = self.submit(cwd="/r0")
+        self.daemon.pause("hold queue", self.now)
+        a = self.submit(argv=["echo", "a"], cwd="/r1")
+        self.now += 1
+        b = self.submit(argv=["echo", "b"], cwd="/r2")
+        self.now += 1
+        c = self.submit(argv=["echo", "c"], cwd="/r3")
+        self.assertEqual([x.id for x in self.daemon.queue(self.now)], [a.id, b.id, c.id])
+
+        # Move c before b when all share priority 0 -> [a, c, b]
+        ok, err, _ = self.daemon.reprioritize(c, self.now, before=b)
+        self.assertTrue(ok, err)
+        self.assertEqual([x.id for x in self.daemon.queue(self.now)], [a.id, c.id, b.id])
+
+        # Move b to front -> [b, a, c]; repeating is a no-op
+        ok, err, _ = self.daemon.reprioritize(b, self.now, front=True)
+        self.assertTrue(ok, err)
+        self.assertEqual([x.id for x in self.daemon.queue(self.now)], [b.id, a.id, c.id])
+        top_prio = b.priority
+        ok, err, _ = self.daemon.reprioritize(b, self.now, front=True)
+        self.assertTrue(ok, err)
+        self.assertEqual(b.priority, top_prio)
+
+        # Move b after c -> [a, c, b]
+        ok, err, _ = self.daemon.reprioritize(b, self.now, after=c)
+        self.assertTrue(ok, err)
+        self.assertEqual([x.id for x in self.daemon.queue(self.now)], [a.id, c.id, b.id])
+
+        # Explicit numeric priority
+        ok, err, _ = self.daemon.reprioritize(c, self.now, priority=500)
+        self.assertTrue(ok, err)
+        self.assertEqual(c.priority, 500)
+        self.assertEqual(self.daemon.queue(self.now)[0].id, c.id)
+
+        # Running builds cannot be reprioritized
+        ok, err, _ = self.daemon.reprioritize(running, self.now, front=True)
+        self.assertFalse(ok)
+        self.assertIn("only queued", err)
+
+        # Protected overdue build stays ahead of front with a note
+        a.submitted = self.now - self.daemon.cfg.starve_seconds - 10
+        ok, err, info = self.daemon.reprioritize(b, self.now, front=True)
+        self.assertTrue(ok, err)
+        self.assertEqual([x.id for x in self.daemon.queue(self.now)][:2], [a.id, b.id])
+        self.assertIsNotNone(info)
+
+        # Persisted on disk
+        with open(os.path.join(c.dir, "ticket.json")) as f:
+            self.assertEqual(json.load(f)["priority"], 500)
+
     def test_a_signalled_or_timed_out_build_teaches_nothing(self):
         killed = self.submit()
         killed.measured = True

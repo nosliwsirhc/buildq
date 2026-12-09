@@ -357,8 +357,11 @@ class Daemon(GitHubMixin, SchedulerMixin):
             return None, f"{ref} matches {len(matches)} tickets; give more of it"
         return None, f"no ticket {ref}"
 
-    def position(self, t: Ticket) -> int | None:
-        return self.queue().index(t) if t.state == "queued" else None
+    def position(self, t: Ticket, now: float | None = None) -> int | None:
+        return self.queue(now).index(t) if t.state == "queued" else None
+
+    def ticket_row(self, t: Ticket, now: float, ahead: int | None = None) -> dict:
+        return t.row(now, ahead, effective_priority=self.weight(t))
 
     def save(self, t: Ticket) -> bool:
         """Write the ticket to disk; False if that failed (a full disk, say), which is logged."""
@@ -375,7 +378,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
         conns = self.watchers.get(t.id)
         if not conns:
             return
-        message = {"type": "ticket", **t.row(now, self.position(t))}
+        message = {"type": "ticket", **self.ticket_row(t, now, self.position(t, now))}
         for conn in list(conns):
             if not conn.send(message):
                 conns.discard(conn)
@@ -426,11 +429,12 @@ class Daemon(GitHubMixin, SchedulerMixin):
             return None, f"bad option: {e}"
         t.attached = bool(msg.get("attach"))
         t.restartable = msg.get("restartable") is True
+        raw_thread = env.get(T3_THREAD_VAR)
+        t.thread_id = raw_thread.strip()[:200] or None if isinstance(raw_thread, str) else None
         agent = None  # the agent session that dropped it off (#71)
         above = machine.agents_above(peer) if peer and not t.attached else []
         if above:
-            thread = env.get(T3_THREAD_VAR, "").strip()[:200]
-            agent = {"pids": above, "thread": thread or None}
+            agent = {"pids": above, "thread": t.thread_id}
         umask = msg.get("umask")
         if isinstance(umask, int) and not isinstance(umask, bool) and 0 <= umask <= 0o777:
             t.umask = umask
@@ -531,6 +535,8 @@ class Daemon(GitHubMixin, SchedulerMixin):
                 x.attached = False  # a dropped-off submission depends on it now: no client owns it
             x.joiners += 1
             x.priority = max(x.priority, t.priority)
+            if not x.thread_id and t.thread_id:
+                x.thread_id = t.thread_id
             if t.notify:
                 x.extra_notify.append(t.notify)
             self.save(x)
@@ -550,6 +556,111 @@ class Daemon(GitHubMixin, SchedulerMixin):
             return last
         self.submit_outcome = {"passed_before": {"id": last.id, "short": last.id[:8], "ended": last.ended}}
         return None
+
+    def reprioritize(
+        self,
+        t: Ticket,
+        now: float,
+        *,
+        priority=None,
+        front: bool = False,
+        before: Ticket | None = None,
+        after: Ticket | None = None,
+    ) -> tuple[bool, str | None, str | None]:
+        """Adjust a queued ticket's priority or move it within its scheduler priority band."""
+        if t.flock:
+            return False, f"{t.id} was started outside the queue; buildq can't reprioritize it", None
+        if t.state != "queued":
+            return False, f"{t.id[:8]} is {t.state}; only queued builds can be reprioritized", None
+        modes = sum((priority is not None, bool(front), before is not None, after is not None))
+        if modes != 1:
+            return False, "specify exactly one of priority, front, before, or after", None
+
+        def lane_prio(x: Ticket) -> int:
+            lane = self.cfg.lanes.get(x.lane)
+            return lane.priority if lane else 0
+
+        def set_weight(x: Ticket, target_weight: int, changed: dict[str, Ticket]) -> None:
+            clamped = max(-1000, min(1000, int(target_weight) - lane_prio(x)))
+            if x.priority != clamped:
+                x.priority = clamped
+                changed[x.id] = x
+
+        changed: dict[str, Ticket] = {}
+        info: str | None = None
+        if priority is not None:
+            if isinstance(priority, bool):
+                return False, "bad option: priority must be an integer", None
+            try:
+                value = int(common.number(priority, "priority", -1000, 1000, integer=True))
+            except (TypeError, ValueError, OverflowError) as e:
+                return False, f"bad option: {e}", None
+            if t.priority != value:
+                t.priority = value
+                changed[t.id] = t
+        else:
+            ordered = self.queue(now)
+            my_tier = self.priority_tier(t, now)
+            same = [x for x in ordered if x.id != t.id and self.priority_tier(x, now) == my_tier]
+            if front:
+                same_with_t = [x for x in ordered if self.priority_tier(x, now) == my_tier]
+                if same and same_with_t and same_with_t[0].id != t.id:
+                    set_weight(t, self.weight(same[0]) + 1, changed)
+                new_pos = self.position(t, now)
+                if new_pos:
+                    earlier = self.queue(now)[:new_pos]
+                    if any(self.priority_tier(x, now) < my_tier for x in earlier):
+                        info = "moved to the front of its tier; an overdue or CI build remains ahead"
+                    else:
+                        info = f"priority reached ceiling ({t.priority}); another queued build remains ahead"
+            else:
+                ref = before if before is not None else after
+                assert ref is not None
+                if ref.id == t.id:
+                    return False, "cannot position a ticket relative to itself", None
+                if ref.flock or ref.state != "queued":
+                    return False, f"{ref.id[:8]} is not queued", None
+                if self.priority_tier(ref, now) != my_tier:
+                    rel = "before" if before is not None else "after"
+                    return False, f"can't place {t.id[:8]} {rel} {ref.id[:8]}: it is in a separate overdue or CI tier", None
+                idx = same.index(ref) + (0 if before is not None else 1)
+                if idx == 0:
+                    set_weight(t, self.weight(same[0]) + 1, changed)
+                elif idx == len(same):
+                    set_weight(t, self.weight(same[-1]) - 1, changed)
+                else:
+                    hi = self.weight(same[idx - 1])
+                    lo = self.weight(same[idx])
+                    if hi - lo >= 2:
+                        set_weight(t, lo + 1, changed)
+                    else:
+                        target_up = lo + 1
+                        delta_up = (target_up + 1) - hi
+                        t_up = target_up - lane_prio(t)
+                        if -1000 <= t_up <= 1000 and all(x.priority + delta_up <= 1000 for x in same[:idx]):
+                            for x in same[:idx]:
+                                x.priority += delta_up
+                                changed[x.id] = x
+                            set_weight(t, target_up, changed)
+                        else:
+                            target_down = hi - 1
+                            delta_down = lo - (target_down - 1)
+                            t_down = target_down - lane_prio(t)
+                            if -1000 <= t_down <= 1000 and all(x.priority - delta_down >= -1000 for x in same[idx:]):
+                                for x in same[idx:]:
+                                    x.priority -= delta_down
+                                    changed[x.id] = x
+                                set_weight(t, target_down, changed)
+                            else:
+                                set_weight(t, target_up, changed)
+                                info = "priority limit reached; exact slot could not be separated"
+        if changed:
+            for item in changed.values():
+                self.save(item)
+                self.broadcast(item, now)
+            common.log(f"reprioritized {t.id} to priority {t.priority} (weight {self.weight(t)})")
+            self.schedule(now)
+        return True, None, info
 
     def cancel(self, t: Ticket, now: float, why: str | None = None) -> None:
         """Cancel a build. `why` is shown with a queued build's ticket when the daemon cancelled it
@@ -1390,7 +1501,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
     # ---- status
 
     def overview(self, now: float) -> dict:
-        queue = self.queue()
+        queue = self.queue(now)
         running = sorted(self.active(), key=lambda t: t.started or 0)
         recent = sorted((t for t in self.tickets.values() if t.state in FINISHED), key=lambda t: t.ended or 0)[-10:]
         out = {
@@ -1398,9 +1509,9 @@ class Daemon(GitHubMixin, SchedulerMixin):
             "builds_cg": self._runner_builds_cgroup(self.runner),
             "machine": self.machine.summary(),
             "budget": self.budget, "config": self.cfg.summary(), "paused": self.paused,
-            "running": [t.row(now) for t in running],
-            "queued": [t.row(now, i) for i, t in enumerate(queue)],
-            "recent": [t.row(now) for t in reversed(recent)],
+            "running": [self.ticket_row(t, now) for t in running],
+            "queued": [self.ticket_row(t, now, i) for i, t in enumerate(queue)],
+            "recent": [self.ticket_row(t, now) for t in reversed(recent)],
         }
         if self.cfg.github_status:
             out["github_status"] = self.github_status_summary()
@@ -1422,7 +1533,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
         for t in sorted(self.tickets.values(), key=lambda t: t.submitted, reverse=True):
             if not everything and t.state in FINISHED and (t.ended or 0) < now - 86400:
                 continue
-            rows.append(t.row(now, queue.index(t) if t.state == "queued" else None))
+            rows.append(self.ticket_row(t, now, queue.index(t) if t.state == "queued" else None))
         return rows
 
     # ---- the loop
@@ -1648,7 +1759,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
                 self.watchers[t.id].add(conn)
                 conn.submission = msg.get("submission")
                 t.sent_cat = None  # send the first reason on the next tick
-            conn.send({"type": "ticket", **t.row(now, self.position(t)), **self.submit_outcome})
+            conn.send({"type": "ticket", **self.ticket_row(t, now, self.position(t, now)), **self.submit_outcome})
         elif op in ("watch", "cancel"):
             t, error = self.resolve(msg.get("ticket"))
             if t is None:
@@ -1662,7 +1773,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
                 who = who if isinstance(who, str) and len(who) <= 100 else None
                 if not msg.get("all") and t.state not in FINISHED:
                     if who is not None and t.interests and who not in t.interests:
-                        conn.send({"type": "ticket", **t.row(now, self.position(t)), "kept": True})
+                        conn.send({"type": "ticket", **self.ticket_row(t, now, self.position(t, now)), "kept": True})
                         return  # not one of its submissions (or one that went already): nothing to stop
                     if who is not None and who in t.interests:
                         # A `run` that made or joined it was interrupted: that submission stops
@@ -1674,7 +1785,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
                             t.attached = "submit" not in t.interests.values()
                             self.save(t)
                             common.log(f"{t.id}: a submission that waited for it went; {len(self.waiting(t, now))} still wait")
-                            conn.send({"type": "ticket", **t.row(now, self.position(t)), "kept": True})
+                            conn.send({"type": "ticket", **self.ticket_row(t, now, self.position(t, now)), "kept": True})
                             return
                     elif who is None and len(self.waiting(t, now)) > 1:
                         conn.send({"type": "error", "error": (
@@ -1697,7 +1808,38 @@ class Daemon(GitHubMixin, SchedulerMixin):
                         t.followed[conn.submission] = now
                         self.save(t)
                 t.sent_cat = None
-            conn.send({"type": "ticket", **t.row(now, self.position(t))})
+            conn.send({"type": "ticket", **self.ticket_row(t, now, self.position(t, now))})
+        elif op == "priority":
+            t, error = self.resolve(msg.get("ticket"))
+            if t is None:
+                conn.send({"type": "error", "error": error})
+                return
+            before_t = after_t = None
+            if msg.get("before") is not None:
+                before_t, error = self.resolve(msg.get("before"))
+                if before_t is None:
+                    conn.send({"type": "error", "error": error})
+                    return
+            if msg.get("after") is not None:
+                after_t, error = self.resolve(msg.get("after"))
+                if after_t is None:
+                    conn.send({"type": "error", "error": error})
+                    return
+            ok, error, info = self.reprioritize(
+                t,
+                now,
+                priority=msg.get("priority"),
+                front=bool(msg.get("front")),
+                before=before_t,
+                after=after_t,
+            )
+            if not ok:
+                conn.send({"type": "error", "error": error})
+                return
+            payload = {"type": "ticket", **self.ticket_row(t, now, self.position(t, now))}
+            if info:
+                payload["note"] = info
+            conn.send(payload)
         elif op == "status":
             refs = msg.get("tickets")
             if refs:
@@ -1707,7 +1849,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
                     if t is None:
                         errors.append(error)
                     else:
-                        rows.append(t.row(now, self.position(t)))
+                        rows.append(self.ticket_row(t, now, self.position(t, now)))
                 conn.send({"type": "tickets", "tickets": rows, "errors": errors})
             else:
                 conn.send({"type": "status", **self.overview(now)})

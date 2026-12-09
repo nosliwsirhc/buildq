@@ -52,7 +52,7 @@ class Ticket:
                "after_release_peak", "release_revoked", "observed_gap", "release_end", "peak_cpu",
                "past_peak_attempts", "past_peak_over", "past_peak_most_over", "past_peak_freed",
                "past_peak_unknown", "past_peak_released", "release_est", "release_oom_base", "release_breach",
-               "release_open_at_gap", "write_dirs", "ci_stops", "yields_to", "yield_until")
+               "release_open_at_gap", "write_dirs", "ci_stops", "yields_to", "yield_until", "thread_id")
 
     def __init__(self, tid: str, argv: list[str], cwd: str, lane: str, key: str, submitted: float,
                  directory: str | None):
@@ -140,6 +140,7 @@ class Ticket:
         self.source = None  # the commit it is of, and whether its tree had changes ({repo, commit, dirty, ...})
         self.dedupe = None  # same source, command, directory, lane and environment: the same build
         self.caller = None  # the unit its client ran in: a session, a CI runner
+        self.thread_id: str | None = None  # T3CODE_THREAD_ID when submitted inside a T3 / Arson thread
         self.from_ci = False  # submitted from a GitHub Actions job, which reports its own result
         # Its lane's workspace_group when it started, kept across reloads: "" for a non-exclusive
         # lane (no group); None when unknown (saved before groups were recorded).
@@ -262,6 +263,7 @@ class Ticket:
             if k in rec:
                 setattr(t, k, rec[k])
         t.take_waits(0, 0, 0)  # numbers only, whatever the file said
+        t.thread_id = t.thread_id.strip()[:200] or None if isinstance(t.thread_id, str) else None
         if "start_rigid" not in rec and (t.started or t.start_rule):  # (saved by an older daemon: #63)
             t.start_rigid = bool(t.rigid)
         for name in ("peak_swap", "tail_used", "start_plan", "start_cores", "started_max_cores", "breaches",
@@ -409,12 +411,14 @@ class Ticket:
             best = max(common.sane_count(getattr(self, name)) or 0.0, value or 0.0)
             setattr(self, name, int(best) if name == "mem_high" else best)
 
-    def row(self, now: float, ahead: int | None = None) -> dict:
+    def row(self, now: float, ahead: int | None = None, effective_priority: int | None = None) -> dict:
         elapsed = round((self.ended or now) - self.started, 1) if self.started else None
         return {
             "id": self.id, "short": self.id if self.flock else self.id[:8], "name": self.name,
             "lane": self.lane, "label": self.label, "key": self.key, "cwd": self.cwd, "state": self.state,
-            "priority": self.priority, "submitted": self.submitted, "started": self.started, "ended": self.ended,
+            "priority": self.priority,
+            "effective_priority": self.priority if effective_priority is None else effective_priority,
+            "submitted": self.submitted, "started": self.started, "ended": self.ended,
             "waited": round((self.started or now) - self.submitted, 1), "elapsed": elapsed,
             "est_cores": self.est_cores, "est_mem": self.est_mem, "est_src": self.est_src,
             "want": self.want, "need": self.need, "granted": self.granted, "elastic": self.elastic,
@@ -423,7 +427,8 @@ class Ticket:
             "peak_cores": round(self.peak_cores, 2), "avg_cores": round(self.avg_cores, 2),
             "measured": self.measured, "exit": self.exit, "oom": self.oom, "timed_out": self.timed_out,
             "mem_wait_some": round(self.mem_wait_some, 1), "mem_wait_full": round(self.mem_wait_full, 1),
-            "mem_high": self.mem_high, "source": self.source, "caller": self.caller, "from_ci": bool(self.from_ci),
+            "mem_high": self.mem_high, "source": self.source, "caller": self.caller,
+            "thread_id": self.thread_id, "from_ci": bool(self.from_ci),
             "agent": self.agent_now if self.state == "queued" else None,
             "frozen": self.frozen,
             "requeues": self.requeues, "ci_stops": self.ci_stops, "yields_to": self.yields_to,
