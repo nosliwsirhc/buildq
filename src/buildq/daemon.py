@@ -430,6 +430,11 @@ class Daemon(GitHubMixin, SchedulerMixin):
                 t.cores_given = common.number(float(msg["cores"]), "cores", 1, self.machine.ncpu)
             if msg.get("mem") is not None:
                 t.mem_given = common.parse_size(msg["mem"], self.machine.mem_total)
+            if msg.get("slots") is not None:
+                t.slots = common.number(msg["slots"], "slots", 1, commands.MAX_SLOTS, integer=True)
+                if t.slots > 1 and not lane.exclusive:
+                    raise ValueError(f"--slots needs a lane that runs one build per workspace; {lane_name} "
+                                     "isn't (exclusive = false), so its builds share a workspace already")
         except (TypeError, ValueError, OverflowError) as e:
             return None, f"bad option: {e}"
         t.attached = bool(msg.get("attach"))
@@ -477,6 +482,8 @@ class Daemon(GitHubMixin, SchedulerMixin):
                 self.save(earlier)
                 return earlier, None
         t.workspace = commands.workspace_of(cwd, env, argv)
+        if t.slots > 1:
+            t.workspace_base = t.workspace  # the queue offers it a free copy each time it looks (scheduler)
         if isinstance(submission, str) and len(submission) <= 100:
             t.submission = submission
             self.submissions[submission] = tid
@@ -492,6 +499,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
         for key, value in self.cfg.env.items():
             job_env.setdefault(key, value.replace("{id}", tid))
         job_env["BUILDQ_JOB"] = tid
+        job_env.pop("BUILDQ_SLOT", None)  # a caller's own (it ran in a copy): set again at start if this has slots
         job_env["BUILDQ_TICKET"] = tid
         t.disk_paths = commands.disk_paths_of(cwd, job_env, argv)  # (configured defaults included: a TMPDIR elsewhere counts)
         t.write_dirs = commands.write_dirs_of(cwd, job_env, argv)

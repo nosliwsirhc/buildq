@@ -37,6 +37,7 @@ A ticket is a UUID; any unique prefix of four or more characters works in its pl
 | `--again` | run it even if the same command on the same source is queued, running, or passed within `reuse_window` |
 | `--reuse` | take an earlier pass of the same command on the same source as its result, even for a command that isn't a check |
 | `--restartable` | it is safe to stop and start over from the beginning (it only builds and tests): stopped to free memory, or to make room for a CI job's build, it is queued again instead of failed. A machine can name such scripts once in `restartable_scripts` (by file name: every script of that name counts, wherever it is) |
+| `--slots N` | it may run in any of N (up to 8) copies of its workspace: the workspace, then the same path with `-2` ... `-N` added. It starts in a free one, and `BUILDQ_SLOT` tells it which; it must then write to that copy. Only in a lane that runs one build per workspace (`exclusive`, the default): elsewhere it is refused. For a job that is often queued behind itself in one build folder, such as a quick check, at the cost of the disk the extra copies take |
 
 A build runs with the environment, working directory, umask and resource limits (open files,
 stack, core size) of the command that submitted it, and no stdin or terminal. `buildq run` streams its
@@ -188,3 +189,4 @@ the news without polling:
 | `BUILDQ_CALLER` | who is submitting, for fair shares; by default the agent session (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `T3CODE_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`), else the cgroup the client runs in (a CI runner's service, a terminal's scope), falling back on flat cgroups to terminal multiplexer/session identity (`TMUX_PANE`, `STY`, `TERM_SESSION_ID`, or process session id) |
 | `BUILDQ_JOB`, `BUILDQ_TICKET` | set inside every build to its ticket. A `buildq run` inside a build runs its command directly, because the build already holds a turn. buildq checks that the build really is running. |
 | `BUILDQ_CORES` | set inside every build: the cores it was given |
+| `BUILDQ_SLOT` | set inside a build submitted with `--slots N` (N above 1): which copy of its workspace it was given, 1 to N. Copy 1 is the workspace itself, copy k the same path with `-k` added (a `CARGO_TARGET_DIR` of `~/.cache/x` gives `~/.cache/x-2` for copy 2). The build must write to that copy; buildq doesn't change the build's own settings. |

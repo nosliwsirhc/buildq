@@ -799,6 +799,8 @@ class SchedulerMixin:
             t.behind = 0
             t.wait_key = ""
             reason, holds = None, True
+            if lane.exclusive and t.slots > 1 and t.workspace_base:
+                self.offer_slot(t, busy_workspaces, lane.workspace_group, weight, now)
             if not os.path.isdir(t.cwd):
                 self.finalize(t, now, None, error=f"its working directory {t.cwd} is gone")
                 continue
@@ -816,10 +818,8 @@ class SchedulerMixin:
             elif self.yielding(t, now):  # whatever its lane: it would take back the room it gave
                 reason, holds = ("held", f"it was stopped to make room for a CI job's build ({t.yields_to[:8]}); it "
                                          "starts once that has started"), False
-            elif lane.exclusive and (lane.workspace_group, t.workspace) in busy_workspaces and not (
-                    # a CI job's build held by ci_first binds only builds of its priority or lower
-                    (holder := busy_workspaces[(lane.workspace_group, t.workspace)]).state == "queued"
-                    and not self.waited_out(holder, now) and weight > self.weight(holder)):
+            elif lane.exclusive and (holder := self.workspace_holder(
+                    busy_workspaces, lane.workspace_group, t.workspace, weight, now)) is not None:
                 what = ("is running" if holder.state != "queued" else
                         "is a CI job's, which goes first, and is held" if not self.waited_out(holder, now)
                         else "has waited longest and is held")
@@ -829,7 +829,9 @@ class SchedulerMixin:
                     t.wait_key = "workspace-self"
                 else:
                     t.wait_key = "workspace"
-                reason, holds = ("workspace", f"another build in the same workspace {what} ({holder.label[:60]}, "
+                every = (f"all {t.slots} copies of its workspace are in use; in copy {t.slot or 1}, "
+                         if t.slots > 1 and t.workspace_base else "")
+                reason, holds = ("workspace", f"{every}another build in the same workspace {what} ({holder.label[:60]}, "
                                               f"{(holder.group_lane or holder.lane) if holder.state != 'queued' else self.lane(holder.lane).name} "
                                               f"lane, {holder.id[:8]}); they would "
                                               "fight over its build directory"), False
@@ -927,6 +929,28 @@ class SchedulerMixin:
                         busy_workspaces[key] = t
         self.budget.update(held_mem=held_mem + sum(mem for _, mem, _ in ci_holds),
                            held_cores=held_cpu + sum(cores for _, _, cores in ci_holds))
+
+    def workspace_holder(self, busy: dict, group: str, workspace: str | None, weight, now: float) -> Ticket | None:
+        """The build that keeps `workspace` from a build of this weight, or None if it is free to it.
+        A CI job's build held by ci_first binds only builds of its priority or lower."""
+        holder = busy.get((group, workspace)) if workspace else None
+        if holder is None or (holder.state == "queued" and not self.waited_out(holder, now)
+                              and weight > self.weight(holder)):
+            return None
+        return holder
+
+    def offer_slot(self, t: Ticket, busy: dict, group: str, weight, now: float) -> None:
+        """A build that may use any of t.slots copies of its workspace is offered, in this order: the
+        first copy nobody holds; else the first one held only by a queued build it may pass (a CI
+        job's weak hold); else the first one a queued build holds, so the usual rules about holds
+        (a build that has waited out its turn takes over a weak hold) apply there; else the first.
+        Done each time the queue looks, so a build that is queued again takes whichever copy is free then."""
+        copies = [(slot, commands.slot_workspace(t.workspace_base, slot)) for slot in range(1, t.slots + 1)]
+        free = [c for c in copies if (group, c[1]) not in busy]
+        passable = [c for c in copies if self.workspace_holder(busy, group, c[1], weight, now) is None]
+        held = sorted((c for c in copies if busy[(group, c[1])].state == "queued"),  # a weak hold first
+                      key=lambda c: self.waited_out(busy[(group, c[1])], now)) if not passable else []
+        t.slot, t.workspace = (free or passable or held or copies)[0]
 
     def build_env(self, t: Ticket, caller_env: dict | None = None) -> dict:
         """Parallelism for the build's tools, unless the caller chose its own."""
@@ -1034,6 +1058,8 @@ class SchedulerMixin:
                                        if t.jobserver and k != "CARGO_MAKEFLAGS"
                                        and tools.uses_makeflags_jobserver(tool) else "")
                 parallel[k] = commands.with_make_flags(rest, mine)
+            if t.slots > 1 and lane.exclusive:
+                parallel["BUILDQ_SLOT"] = str(t.slot or 1)  # which copy of its workspace it has (offer_slot)
             common.write_json(os.path.join(t.dir, "parallel.json"), parallel)
             t.nice = None
             if self.runner.name == "direct":

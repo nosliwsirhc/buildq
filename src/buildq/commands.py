@@ -834,7 +834,7 @@ VOLATILE_ENV = re.compile(
     r"CLAUDE_PID|CLAUDE_CODE_(SESSION_ID|CHILD_SESSION|SESSION_ATTENDED|MESSAGING_SOCKET|MESSAGING_TOKEN)|"
     r"T3CODE_THREAD_ID|CODEX_(THREAD|SESSION)_ID|"
     r"ANTIGRAVITY_(AGENT|AGENTAPI_EXE|APP_DATA_DIR|CONVERSATION_ID|CSRF_TOKEN|LS_ADDRESS|LS_VERSION|PROJECT_ID|SOURCE_METADATA|TRAJECTORY_ID)|"
-    r"KITTY_WINDOW_ID|WEZTERM_PANE|VSCODE_GIT_IPC_HANDLE|VSCODE_IPC_HOOK_CLI|BUILDQ_(AS|FALLBACK|SOURCE|CALLER|SOCKET|BIN)")
+    r"KITTY_WINDOW_ID|WEZTERM_PANE|VSCODE_GIT_IPC_HANDLE|VSCODE_IPC_HOOK_CLI|BUILDQ_(AS|FALLBACK|SOURCE|CALLER|SOCKET|BIN|SLOT)")
 
 
 def env_digest(env: dict[str, str]) -> str:
@@ -962,6 +962,16 @@ def workspace_of(cwd: str, env: dict, argv: list[str] | None = None) -> str:
     if top in (None, "/", os.path.expanduser("~")):  # a dotfiles repo isn't a workspace
         top = eff_cwd
     return "tree:" + os.path.realpath(top)
+
+
+MAX_SLOTS = 8  # `--slots`: the most copies of a workspace one build may choose between
+
+
+def slot_workspace(base: str, slot: int) -> str:
+    """Copy `slot` of workspace `base`: the first is `base` itself, copy k its path with "-k" added
+    (target:/x/cache, then target:/x/cache-2, ...). A build that names that path itself (a job that
+    prepares the second copy, say) is in the same workspace, so the two take turns."""
+    return base if slot <= 1 else f"{base}-{slot}"
 
 
 def within_home(path: str) -> str | None:

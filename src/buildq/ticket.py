@@ -52,7 +52,8 @@ class Ticket:
                "after_release_peak", "release_revoked", "observed_gap", "release_end", "peak_cpu",
                "past_peak_attempts", "past_peak_over", "past_peak_most_over", "past_peak_freed",
                "past_peak_unknown", "past_peak_released", "release_est", "release_oom_base", "release_breach",
-               "release_open_at_gap", "write_dirs", "ci_stops", "yields_to", "yield_until", "thread_id")
+               "release_open_at_gap", "write_dirs", "ci_stops", "yields_to", "yield_until", "thread_id",
+               "slots", "workspace_base", "slot")
 
     def __init__(self, tid: str, argv: list[str], cwd: str, lane: str, key: str, submitted: float,
                  directory: str | None):
@@ -68,6 +69,11 @@ class Ticket:
         self.priority = 0
         self.timeout = None
         self.workspace = None
+        # `--slots N`: it may run in any of N copies of its workspace (commands.slot_workspace);
+        # workspace_base is the first, and workspace the copy it is in or was last offered.
+        self.slots = 1
+        self.workspace_base: str | None = None
+        self.slot: int | None = None
         self.disk_paths: list[str] = []
         self.submission = None
         self.attached = False  # submitted by `buildq run`: cancelled once nobody follows it
@@ -286,6 +292,10 @@ class Ticket:
         t.release_open_at_gap = t.release_open_at_gap is True
         t.group_lane = t.group_lane if isinstance(t.group_lane, str) else None
         t.workspace_group = t.workspace_group if isinstance(t.workspace_group, str) else None
+        t.slots = t.slots if isinstance(t.slots, int) and not isinstance(t.slots, bool) and 1 <= t.slots <= commands.MAX_SLOTS else 1
+        t.workspace_base = t.workspace_base if isinstance(t.workspace_base, str) and t.workspace_base and t.slots > 1 else None
+        t.slots = t.slots if t.workspace_base else 1  # (a record with copies but no first one: none to choose)
+        t.slot = t.slot if isinstance(t.slot, int) and not isinstance(t.slot, bool) and 1 <= t.slot <= t.slots else None
         t.observed_gap = t.observed_gap is True
         t.cap_killed = t.cap_killed is True
         t.write_dirs = [r for r in (commands.within_home(d) for d in t.write_dirs if isinstance(d, str))
