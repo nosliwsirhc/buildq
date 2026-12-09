@@ -282,9 +282,9 @@ def kinfo(pid: int, strict: bool = False):
     return got[1:] if got[0] == pid else None
 
 
-def all_kinfo(uid: int) -> dict[int, tuple]:
+def all_kinfo(uid: int, strict: bool = False) -> dict[int, tuple]:
     """kinfo() of every process whose effective uid is `uid`, in one sysctl."""
-    raw = _kinfo_sysctl(KERN_PROC_UID, uid) or b""
+    raw = _kinfo_sysctl(KERN_PROC_UID, uid, strict=strict) or b""
     out = {}
     for at in range(0, len(raw) - _KINFO_SIZE + 1, _KINFO_SIZE):
         got = _parse_kinfo(raw, at)

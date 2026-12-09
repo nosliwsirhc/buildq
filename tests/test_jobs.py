@@ -697,6 +697,22 @@ class Turns(DaemonCase):
             ("launchctl", ("bootstrap", "gui/501", plist)),
         ])
 
+        # Loaded stop owned by launchd boots out the agent and reports stopped.
+        loaded_owned = subprocess.CompletedProcess(["launchctl"], 0, "service = {\n\tpid = 42\n}\n", "")
+        with mock.patch.object(client, "_launchctl", side_effect=[loaded_owned, ok_proc]) as lc, \
+                mock.patch.object(client, "_live_daemon_target", return_value=(42, 100, "pid")), \
+                mock.patch.object(machine, "pid_is_buildqd", return_value=False), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(client._daemon_via_launchd("stop", target, plist, "/s", "/s/sock", "/s/pid"), 0)
+            self.assertEqual(lc.call_args_list, [mock.call("print", target), mock.call("bootout", target)])
+
+        # Loaded stop with a different live daemon boots out launchd and falls through to local stop.
+        loaded_other = subprocess.CompletedProcess(["launchctl"], 0, "service = {\n\tpid = 77\n}\n", "")
+        with mock.patch.object(client, "_launchctl", side_effect=[loaded_other, ok_proc]) as lc, \
+                mock.patch.object(client, "_live_daemon_target", return_value=(42, 100, "pid")):
+            self.assertIsNone(client._daemon_via_launchd("stop", target, plist, "/s", "/s/sock", "/s/pid"))
+            self.assertEqual(lc.call_args_list, [mock.call("print", target), mock.call("bootout", target)])
+
     def test_a_signalled_or_timed_out_build_teaches_nothing(self):
         killed = self.submit()
         killed.measured = True

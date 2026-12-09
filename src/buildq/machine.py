@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 
-from .common import DEVNULL, KIB, MIB, UID
+from .common import DEVNULL, KIB, MIB, UID, thread_id
 
 CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 PR_SET_CHILD_SUBREAPER = 36
@@ -991,10 +991,10 @@ def proc_gone(pid, start) -> bool:
     return False
 
 
-def own_pids():
-    """The pids of this user's processes, from /proc."""
+def own_pids(strict: bool = False):
+    """The pids of this user's processes, from /proc (or sysctl on macOS)."""
     if DARWIN:
-        yield from _darwin.all_kinfo(UID)
+        yield from _darwin.all_kinfo(UID, strict=strict)
         return
     for entry in os.listdir("/proc"):
         if entry.isdigit():
@@ -1053,7 +1053,7 @@ def live_threads() -> dict[str, list[list[int]]]:
     other failure to read is raised, so that it isn't taken for there being no such process."""
     out: dict[str, list[list[int]]] = {}
     prefix = T3_THREAD_VAR.encode() + b"="
-    for pid in own_pids():
+    for pid in own_pids(strict=True):
         if not is_agent(pid, strict=True):
             continue
         if DARWIN:
@@ -1067,7 +1067,7 @@ def live_threads() -> dict[str, list[list[int]]]:
             except (FileNotFoundError, ProcessLookupError, PermissionError):
                 continue
         thread = next((v[len(prefix):] for v in entries if v.startswith(prefix)), b"")
-        thread = common.thread_id(thread.decode(errors="replace"))
+        thread = thread_id(thread.decode(errors="replace"))
         stat = proc_stat(pid, strict=True)
         if thread and stat and stat[1] not in ("Z", "X"):
             out.setdefault(thread, []).append([pid, stat[0]])
