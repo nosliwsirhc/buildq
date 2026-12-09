@@ -293,7 +293,8 @@ class Ticket:
         t.group_lane = t.group_lane if isinstance(t.group_lane, str) else None
         t.workspace_group = t.workspace_group if isinstance(t.workspace_group, str) else None
         t.slots = t.slots if isinstance(t.slots, int) and not isinstance(t.slots, bool) and 1 <= t.slots <= commands.MAX_SLOTS else 1
-        t.workspace_base = t.workspace_base if isinstance(t.workspace_base, str) and t.slots > 1 else None
+        t.workspace_base = t.workspace_base if isinstance(t.workspace_base, str) and t.workspace_base and t.slots > 1 else None
+        t.slots = t.slots if t.workspace_base else 1  # (a record with copies but no first one: none to choose)
         t.slot = t.slot if isinstance(t.slot, int) and not isinstance(t.slot, bool) and 1 <= t.slot <= t.slots else None
         t.observed_gap = t.observed_gap is True
         t.cap_killed = t.cap_killed is True

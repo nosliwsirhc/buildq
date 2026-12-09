@@ -829,7 +829,8 @@ class SchedulerMixin:
                     t.wait_key = "workspace-self"
                 else:
                     t.wait_key = "workspace"
-                every = f"all {t.slots} copies of its workspace are in use; in the first, " if t.slots > 1 else ""
+                every = (f"all {t.slots} copies of its workspace are in use; in copy {t.slot or 1}, "
+                         if t.slots > 1 and t.workspace_base else "")
                 reason, holds = ("workspace", f"{every}another build in the same workspace {what} ({holder.label[:60]}, "
                                               f"{(holder.group_lane or holder.lane) if holder.state != 'queued' else self.lane(holder.lane).name} "
                                               f"lane, {holder.id[:8]}); they would "
@@ -939,16 +940,16 @@ class SchedulerMixin:
         return holder
 
     def offer_slot(self, t: Ticket, busy: dict, group: str, weight, now: float) -> None:
-        """A build that may use any of t.slots copies of its workspace is offered the first free one
-        (or, with none free, the first, so it waits there and says why). Done each time the queue
-        looks, so a build that is queued again takes whichever copy is free then."""
-        for slot in range(1, t.slots + 1):
-            workspace = commands.slot_workspace(t.workspace_base, slot)
-            if self.workspace_holder(busy, group, workspace, weight, now) is None:
-                break
-        else:
-            slot, workspace = 1, t.workspace_base
-        t.slot, t.workspace = slot, workspace
+        """A build that may use any of t.slots copies of its workspace is offered, in this order: the
+        first copy nobody holds; else the first one held only by a queued build it may pass (a CI
+        job's weak hold); else the first one a queued build holds, so the usual rules about holds
+        (a build that has waited out its turn takes over a weak hold) apply there; else the first.
+        Done each time the queue looks, so a build that is queued again takes whichever copy is free then."""
+        copies = [(slot, commands.slot_workspace(t.workspace_base, slot)) for slot in range(1, t.slots + 1)]
+        free = [c for c in copies if (group, c[1]) not in busy]
+        passable = [c for c in copies if self.workspace_holder(busy, group, c[1], weight, now) is None]
+        held = [c for c in copies if busy[(group, c[1])].state == "queued"] if not passable else []
+        t.slot, t.workspace = (free or passable or held or copies)[0]
 
     def build_env(self, t: Ticket, caller_env: dict | None = None) -> dict:
         """Parallelism for the build's tools, unless the caller chose its own."""
