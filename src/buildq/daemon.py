@@ -430,6 +430,8 @@ class Daemon(GitHubMixin, SchedulerMixin):
                 t.cores_given = common.number(float(msg["cores"]), "cores", 1, self.machine.ncpu)
             if msg.get("mem") is not None:
                 t.mem_given = common.parse_size(msg["mem"], self.machine.mem_total)
+            if msg.get("slots") is not None:
+                t.slots = common.number(msg["slots"], "slots", 1, commands.MAX_SLOTS, integer=True)
         except (TypeError, ValueError, OverflowError) as e:
             return None, f"bad option: {e}"
         t.attached = bool(msg.get("attach"))
@@ -477,6 +479,8 @@ class Daemon(GitHubMixin, SchedulerMixin):
                 self.save(earlier)
                 return earlier, None
         t.workspace = commands.workspace_of(cwd, env, argv)
+        if t.slots > 1:
+            t.workspace_base = t.workspace  # the queue offers it a free copy each time it looks (scheduler)
         if isinstance(submission, str) and len(submission) <= 100:
             t.submission = submission
             self.submissions[submission] = tid

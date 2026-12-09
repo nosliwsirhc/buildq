@@ -233,6 +233,63 @@ class Admission(DaemonCase):
         again = self.submit(("cargo", "test"), cwd=tree)  # and the other way round
         self.assertEqual((again.state, again.reason_cat), ("queued", "workspace"))
 
+    def slotted(self, target, slots=2, cwd=None):
+        return self.submit(("bash", "check.sh"), lane="check", cwd=cwd or self.workdir(),
+                           env={"CARGO_TARGET_DIR": target}, slots=slots)
+
+    def slot_given(self, t):
+        with open(os.path.join(t.dir, "parallel.json")) as f:
+            return json.load(f).get("BUILDQ_SLOT")
+
+    def test_a_build_with_slots_starts_in_a_free_copy_of_its_workspace(self):
+        self.with_check_lane()
+        target = os.path.join(self.tmp.name, "cache", "qc")
+        first, second, third = (self.slotted(target) for _ in range(3))
+        self.assertEqual(self.states(first, second, third), ["running", "running", "queued"])
+        base = "target:" + os.path.realpath(target)
+        self.assertEqual((first.workspace, second.workspace), (base, base + "-2"))
+        self.assertEqual((self.slot_given(first), self.slot_given(second)), ("1", "2"))
+        self.assertEqual(third.reason_cat, "workspace")
+        self.assertIn("all 2 copies of its workspace are in use", third.reason)
+        self.finish(second)  # the second copy frees up first: the one waiting takes it
+        self.daemon.schedule(self.now + 31)
+        self.assertEqual((third.state, third.workspace, self.slot_given(third)), ("running", base + "-2", "2"))
+
+    def test_a_build_naming_a_copy_takes_turns_with_one_in_it(self):
+        self.with_check_lane()
+        target = os.path.join(self.tmp.name, "cache", "qc")
+        first, second = self.slotted(target), self.slotted(target)
+        prepare = self.submit(("bash", "prepare.sh"), lane="check", cwd=self.workdir(),
+                              env={"CARGO_TARGET_DIR": target + "-2"})  # the second copy, by its own path
+        self.assertEqual(self.states(first, second, prepare), ["running", "running", "queued"])
+        self.assertEqual(prepare.reason_cat, "workspace")
+        self.assertIn(second.id[:8], prepare.reason)
+
+    def test_without_slots_nothing_changes(self):
+        self.with_check_lane()
+        target = os.path.join(self.tmp.name, "cache", "qc")
+        one = self.submit(("bash", "check.sh"), lane="check", cwd=self.workdir(), env={"CARGO_TARGET_DIR": target})
+        two = self.submit(("bash", "check.sh"), lane="check", cwd=self.workdir(), env={"CARGO_TARGET_DIR": target})
+        self.assertEqual(self.states(one, two), ["running", "queued"])
+        self.assertNotIn("copies", two.reason)
+        self.assertIsNone(self.slot_given(one))
+
+    def test_slots_are_checked_and_kept_across_a_restart(self):
+        self.with_check_lane()
+        for bad in (0, 9, 1.5, "2", True):
+            _, error = self.daemon.submit({"argv": ["bash", "x.sh"], "cwd": self.workdir(), "lane": "check",
+                                           "env": {}, "slots": bad}, self.now)
+            self.assertIn("slots", error or "")
+        target = os.path.join(self.tmp.name, "cache", "qc")
+        first, second = self.slotted(target), self.slotted(target)
+        again = daemon.Daemon(self.config_path, self.state, machine=self.machine, runner=self.runner,
+                              queries=common.InlineExecutor())
+        self.addCleanup(lambda: (again.stop_memory_watch(), [again.close_jobserver(x) for x in again.tickets.values()]))
+        again.load_tickets(self.now + 10)
+        kept = again.tickets[second.id]
+        self.assertEqual((kept.slots, kept.slot, kept.workspace_base, kept.workspace),
+                         (2, 2, first.workspace, first.workspace + "-2"))
+
     def test_two_in_one_group_queued_in_the_same_pass_start_one_at_a_time(self):
         self.with_check_lane()
         self.daemon.cfg.max_jobs = 0  # hold both in the queue

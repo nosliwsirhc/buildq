@@ -170,7 +170,12 @@ and walks the queue in order, starting each ticket for which, in this order:
    Non-exclusive lanes take no part, and a config whose group mixes them, or names no other lane,
    is refused. A build that has waited `starve_seconds` and is held holds its workspace too, so
    a quicker lane in its group can't keep taking it. The wait reason names the build holding the
-   workspace;
+   workspace. A build submitted with `--slots N` may use any of N copies of its workspace: the
+   workspace itself, then the same path with `-2` ... `-N` added. Each time the queue looks it is
+   offered the first copy that is free (or the first, to wait in, if none is), and it starts there
+   with `BUILDQ_SLOT` set to the copy's number; the copy it ran in is what the history records. A
+   build that names a copy's path itself (a job preparing the second copy) is in that workspace and
+   takes turns with one there. The build itself must use the copy it was given;
 5. memory pressure is at most `mem_psi_block` whenever available memory is low (under twice
    `mem_floor` or a quarter of RAM: with plenty of RAM free, a single build slowed at its own
    `MemoryHigh` or routine zram swap-in can raise system PSI without the machine being short);

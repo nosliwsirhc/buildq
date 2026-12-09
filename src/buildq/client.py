@@ -920,7 +920,7 @@ def submit_message(args, command: list[str], watch: bool, submission: str) -> di
             "cores": args.cores, "mem": args.mem, "priority": args.priority, "timeout": args.timeout,
             "name": args.name, "notify": args.notify, "watch": watch, "caller": caller(),
             "source": source_of(cwd), "again": bool(args.again), "reuse": True if args.reuse else None,
-            "restartable": bool(args.restartable)}
+            "restartable": bool(args.restartable), "slots": args.slots}
 
 
 def again_hint() -> str:
@@ -1078,7 +1078,7 @@ def runs_directly(args, command: list[str]) -> bool:
     given any option of its own (a lane, a time limit, a name, a finish hook, --again, ...): then
     it queues as asked, and the daemon checks the option. If the shim can't be read, or is an older
     one without the rule, everything queues as before."""
-    given = (args.lane, args.cores, args.mem, args.timeout, args.name, args.notify)
+    given = (args.lane, args.cores, args.mem, args.timeout, args.name, args.notify, args.slots)
     if any(x is not None for x in given) or args.priority or args.again or args.reuse or args.restartable:
         return False
     try:
@@ -2158,6 +2158,9 @@ def _main(argv=None) -> int:
                            help="take an earlier pass on the same source as the result, for any command")
         p.add_argument("--restartable", action="store_true",
                        help="safe to stop and start over from the beginning if the machine runs short of memory")
+        p.add_argument("--slots", type=int, metavar="N",
+                       help="it may run in any of N copies of its workspace (the workspace, then the same "
+                            "path with -2 ... -N added); it starts in a free one, and BUILDQ_SLOT tells it which")
         p.add_argument("command", nargs=argparse.REMAINDER, help="the command and its arguments")
 
     build_options(sub.add_parser("submit", help="queue a build; prints its ticket"))

@@ -964,6 +964,16 @@ def workspace_of(cwd: str, env: dict, argv: list[str] | None = None) -> str:
     return "tree:" + os.path.realpath(top)
 
 
+MAX_SLOTS = 8  # `--slots`: the most copies of a workspace one build may choose between
+
+
+def slot_workspace(base: str, slot: int) -> str:
+    """Copy `slot` of workspace `base`: the first is `base` itself, copy k its path with "-k" added
+    (target:/x/cache, then target:/x/cache-2, ...). A build that names that path itself (a job that
+    prepares the second copy, say) is in the same workspace, so the two take turns."""
+    return base if slot <= 1 else f"{base}-{slot}"
+
+
 def within_home(path: str) -> str | None:
     """`path` resolved, if it lies inside the user's home (not home itself); else None. The
     folders `buildq top` measures are kept to these."""
