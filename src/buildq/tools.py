@@ -297,10 +297,7 @@ def _cargo_target_dir(args: list[str], cwd: str, env: dict) -> str | None:
     d = start
     root = None
     while True:
-        locked = os.path.isfile(os.path.join(d, "Cargo.lock"))
-        if locked and root is None:
-            root = d
-            break
+        # A member can still have a stale lockfile from a standalone build.
         data = _cargo_toml(os.path.join(d, "Cargo.toml"))
         if data is not None:
             if root is None:
@@ -321,7 +318,9 @@ def _cargo_target_dir(args: list[str], cwd: str, env: dict) -> str | None:
                 ):
                     root = d
                 break
-        elif locked:
+        # Cargo may accept newer TOML syntax than Python. Keep the lockfile
+        # as evidence of the root when we couldn't read the manifest.
+        if not data and os.path.isfile(os.path.join(d, "Cargo.lock")):
             root = d
             break
         parent = os.path.dirname(d)

@@ -728,8 +728,13 @@ def _uses_tool(tool: str, args: list[str], names: frozenset[str]) -> bool:
     return False
 
 
-def _uv_run_command(args: list[str]) -> list[str] | None:
+UV_REDIRECTS = ("UV_WORKING_DIR", "UV_PROJECT", "UV_ENV_FILE")
+
+
+def _uv_run_command(args: list[str], env: dict | None = None) -> list[str] | None:
     """Only unwrap an unambiguous executable, never a Python module or nested uv."""
+    if env and any(env.get(k) for k in UV_REDIRECTS):
+        return None  # a different directory or env file can change Cargo's output
     parsed = tools._uv_parse_strict(args)
     if parsed:
         sub, inner, is_module, _ = parsed
@@ -786,7 +791,7 @@ def paths_inside(argv: list[str], cwd: str, top: str, env: dict | None = None) -
     if "uv" in basenames:
         if any(a == "--project" or a.startswith("--project=") for a in words):
             return False  # uv's --project moves project discovery to another folder
-        if any(effective_env.get(k) for k in ("UV_WORKING_DIR", "UV_PROJECT", "UV_ENV_FILE")):
+        if any(effective_env.get(k) for k in UV_REDIRECTS):
             return False  # env redirects uv to another directory or external .env file
     sure_tool, sure_args = sure_tool_and_args(argv)
     if tool == "go" or sure_tool == "go":
@@ -970,7 +975,7 @@ def status_context(argv: list[str], cwd: str, repo: str | None = None, name: str
 
 def _cargo_output(tool: str, args: list[str], cwd: str, env: dict) -> str | None:
     """Resolve output for Cargo and scripts that may invoke it in a Rust checkout."""
-    if tool == "uv" and (inner := _uv_run_command(args)):
+    if tool == "uv" and (inner := _uv_run_command(args, env)):
         tool, args = os.path.basename(inner[0]), inner[1:]
     if tool in ("npx", "pnpx", "bunx", "pnpm"):
         tool, args = sure_tool_and_args([tool, *args])
@@ -1094,7 +1099,7 @@ def is_cold(argv: list[str], cwd: str, env: dict) -> bool:
     stripped, eff_cwd, eff_env = effective_context(argv, cwd, env)
     if not stripped:
         return False
-    if os.path.basename(stripped[0]) == "uv" and (inner := _uv_run_command(stripped[1:])):
+    if os.path.basename(stripped[0]) == "uv" and (inner := _uv_run_command(stripped[1:], eff_env)):
         stripped = inner
     return tools.is_cold_for(os.path.basename(stripped[0]), stripped[1:], eff_cwd, eff_env)
 

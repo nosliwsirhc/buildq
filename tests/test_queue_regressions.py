@@ -201,7 +201,11 @@ class Outputs(DaemonCase):
         self.assertEqual(explicit.workspace, "target:" + str(root.resolve() / "member/local"))
         pointer = os.path.relpath(root, outside)
         (outside / "Cargo.toml").write_text(f'[package]\nworkspace="{pointer}"\n')
-        self.assertEqual(commands.workspace_of(str(outside), {}, ["cargo", "build"]), base.workspace)
+        for package in (root / "member", outside):
+            with self.subTest(stale_lock=package):
+                (package / "Cargo.lock").touch()
+                self.assertEqual(commands.workspace_of(str(package), {}, ["cargo", "build"]), base.workspace)
+                self.assertFalse(commands.is_cold(["cargo", "build"], str(package), {}))
         (root / "Cargo.lock").touch()
         for name in ("excluded", "child"):
             direct = ["cargo", "build", "--manifest-path", name + "/Cargo.toml"]
@@ -215,6 +219,12 @@ class Outputs(DaemonCase):
                 (root / name / "target/debug").mkdir(parents=True)
                 self.assertFalse(commands.is_cold(wrapped, str(root), {}))
 
+        with self.subTest(manifest="TOML 1.1 inline table"):
+            # Cargo accepts this trailing comma, older tomllib versions don't.
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nmembers=["member"]\n[workspace.dependencies]\nserde = { version = "1", }\n')
+            self.assertEqual(commands.workspace_of(str(root / "member"), {}, ["cargo", "build"]), base.workspace)
+
     def test_uv_uses_only_the_arguments_of_a_known_cargo_executable(self):
         cwd = self.workdir()
         env = {"CARGO_TARGET_DIR": "outer"}
@@ -225,6 +235,13 @@ class Outputs(DaemonCase):
             with self.subTest(prefix=prefix):
                 self.assertEqual(commands.workspace_of(cwd, env, prefix + inner),
                                  "target:" + str(Path(cwd).resolve() / folder))
+
+        for redirect in ("UV_WORKING_DIR=sub", "UV_PROJECT=sub", "UV_ENV_FILE=build.env"):
+            with self.subTest(redirect=redirect):
+                wrapped = ["env", redirect, "uv", "run", "--no-sync", *inner]
+                self.assertEqual(commands.workspace_of(cwd, env, wrapped),
+                                 "target:" + str(Path(cwd).resolve() / "outer"))
+                self.assertFalse(commands.is_cold(wrapped, cwd, env))
 
     def test_defaults_and_config_resolve_relative_paths_before_planning(self):
         target = Path(self.tmp.name, "shared")
