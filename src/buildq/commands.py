@@ -274,12 +274,12 @@ def command_words(argv: list[str], labels: "frozenset[str] | tuple" = ()) -> lis
         return ["?"]
     # Destination IDs and names vary per run and may be private. Retain only a known SDK family.
     platform = ""
-    if os.path.basename(t[0]) in tools.APPLE_TOOLS:
+    if os.path.basename(t[0]) in tools.APPLE_TOOLS and tools.apple_action(os.path.basename(t[0]), t[1:]):
         for entry in option_values(t, {"-destination", "-sdk", "--sdk"}):
-            match = re.search(r"(?:^|/)platform=(iOS Simulator|iOS|macOS|tvOS Simulator|watchOS Simulator)(?:,|$)", entry)
+            match = re.search(r"(?:^|/)platform=(macOS|(?:iOS|tvOS|watchOS|visionOS)(?: Simulator)?)(?:,|$)", entry)
             if match:
                 platform = match[1].replace(" ", "-")
-            elif re.fullmatch(r"(macosx|iphoneos|iphonesimulator)[0-9.]*", entry):
+            elif re.fullmatch(r"(macosx|iphoneos|iphonesimulator|appletvos|appletvsimulator|watchos|watchsimulator|xros|xrsimulator)[0-9.]*", entry):
                 platform = re.sub(r"[0-9.]+$", "", entry)
     # Nothing that could hold a credential reaches a key, not even through basename().
     t = [t[0]] + tools.redact_args(t[1:])

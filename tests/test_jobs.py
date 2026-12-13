@@ -1714,6 +1714,20 @@ class AppleBuilds(DaemonCase):
         self.assertEqual(scratch, commands.workspace_of(right, {}, ["swift", "build",
                          "--scratch-path=" + os.path.join(left, ".build")]))
 
+        self.assertEqual(commands.workspace_of(left, {}, ["swift", "build", "--package-path", right,
+                         "--scratch-path", ".build"]), scratch)
+        self.assertEqual(commands.workspace_of(left, {}, ["swift", "test", "--", "--scratch-path", "other"]), scratch)
+
+    def test_apple_driver_flags_belong_to_the_driver(self):
+        self.assertEqual(commands.command_words(["swift", "build", "-c", "debug", "--configuration=release",
+                         "-Xswiftc", "-cross-module-optimization"]), ["swift", "build", "release"])
+        self.assertEqual(commands.command_words(["xcrun", "--sdk", "iphonesimulator", "simctl", "list"]), ["xcrun"])
+        self.assertTrue(tools.honors_grant_for("xcodebuild", ["test-without-building"]))
+        for tail in (["--", "--parallel"], ["--", "--help"], ["--", "-j", "2"], ["-Xswiftc", "-j4"]):
+            args = ["swift", "test"] + tail
+            self.assertEqual(tools.rewrite_argv_for("swift", args, 0, 3, None, True),
+                             ["swift", "test", "-j", "3"] + tail)
+
     def test_worker_limits_respect_explicit_choices(self):
         for argv, expected in (
             (["swift", "build"], ["swift", "build", "-j", "3"]),
@@ -1735,7 +1749,8 @@ class AppleBuilds(DaemonCase):
         shim = client.shim_classifier()
         for args in (["swift", "run"], ["swift", "build", "--show-bin-path"], ["swiftc", "-"],
                      ["xcrun", "--find", "swift"], ["xcrun", "simctl", "list"], ["xcrun", "notarytool", "submit"],
-                     ["xcodebuild", "-showBuildSettings"], ["xcodebuild", "-exportArchive"], ["xcodebuild", "-version"]):
+                     ["xcodebuild", "-create-xcframework"], ["xcodebuild", "-find-executable", "clang"],
+                     ["xcodebuild", "-find-library", "z"], ["xcodebuild", "-showBuildSettings"], ["xcodebuild", "-exportArchive"], ["xcodebuild", "-version"]):
             self.assertFalse(shim.heavy(args[0], args[1:]), args)
             self.assertIsNone(tools.rewrite_argv_for(args[0], args, 0, 3, None, False))
         for action in ("clean", "archive", "build", "test", "test-without-building"):

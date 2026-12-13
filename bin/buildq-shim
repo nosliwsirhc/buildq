@@ -166,12 +166,10 @@ def never_builds(tool: str, args: list[str]) -> bool:
 def heavy(tool: str, args: list[str]) -> bool:
     if tool in ("xcodebuild", "swift", "swiftc", "xcrun"):
         # Use the same driver parser as the daemon. Other shims pay no package import cost.
-        prefix = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-        for lib in ("lib/buildq/current", "src"):
-            root = os.path.join(prefix, lib)
-            if os.path.isfile(os.path.join(root, "buildq", "tools.py")):
-                sys.path.insert(0, os.path.realpath(root))
-                break
+        if "buildq" not in sys.modules:
+            # Let the adjacent launcher select the same source or installed release as the CLI.
+            import runpy
+            runpy.run_path(os.path.join(os.path.dirname(os.path.realpath(__file__)), "buildq"))
         from buildq import tools
         return tools.apple_action(tool, args) is not None
     if tool == "ctest":

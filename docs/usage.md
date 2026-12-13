@@ -213,6 +213,8 @@ absolute tool paths, or when the shell does not load your PATH. For example:
 On a remote Mac, put `buildq run` **inside** the SSH command so that the Mac schedules
 the work. A client that sets `T3CODE_THREAD_ID` on that host can associate the ticket
 with its thread. An ordinary SSH connection does not forward the variable by default.
+For unattended workflows, check `buildq ping` first and set `BUILDQ_FALLBACK=fail` to
+exit if the queue is unavailable before submission. The default is to wait for it.
 
 The queue sets `-jobs` for Xcode and `-j` for Swift when it starts a build. With
 `test_threads = true`, the grant also limits parallel test workers. Explicit counts win.
