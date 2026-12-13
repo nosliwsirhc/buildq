@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 import os
+from pathlib import PurePath
 import re
 import shlex
 from types import MappingProxyType
@@ -242,7 +243,8 @@ def _cargo_config_target(cwd: str, env: dict, overrides: list[str]) -> str | Non
                     data = tomllib.loads(f.read(1024 * 1024).decode())
             target = data.get("build", {}).get("target-dir")
             if isinstance(target, str) and target and "\0" not in target:
-                base = cwd if inline else os.path.dirname(os.path.dirname(value))
+                # Rust Path::parent ignores "." but preserves ".." components.
+                base = cwd if inline else PurePath(value).parent.parent
                 return os.path.join(base, target)
         except (OSError, ValueError, AttributeError, RecursionError):
             pass  # leave configuration diagnostics to Cargo

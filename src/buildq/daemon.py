@@ -569,10 +569,10 @@ class Daemon(GitHubMixin, SchedulerMixin):
         # A queued cancellation or preparation failure never ran. Once launched,
         # any newer unsuccessful attempt supersedes a pass, including a timeout.
         last = max((x for x in same if x.state in FINISHED and x.ended
-                    and (x.ran_in is not None or x.exit is not None)),
+                    and (x.ran_in is not None or x.exit is not None)
+                    and (x.slots == t.slots or reuse is True or x.state != "succeeded")),
                    key=lambda x: (x.ended, x.submitted, x.state != "succeeded"), default=None)
         if (last is None or last.state != "succeeded" or not last.source_verified
-                or (last.slots != t.slots and reuse is not True)
                 or now - last.ended > self.cfg.reuse_window):
             return None
         if reuse is True or (reuse is None and commands.reusable_check(t.argv)):
@@ -1174,6 +1174,8 @@ class Daemon(GitHubMixin, SchedulerMixin):
         t.timed_out = timed_out
         t.error = error or (f"timed out after {t.timeout or 0:.0f}s" if timed_out else None)
         t.ended = now
+        if t.state == "starting" and exit_code is None and os.path.exists(os.path.join(t.dir, "env.json")):
+            t.ran_in = None  # the supervisor never claimed this attempt
         if t.cancel_requested:
             t.state = "cancelled"
         elif exit_code is None:

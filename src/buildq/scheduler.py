@@ -838,7 +838,7 @@ class SchedulerMixin:
             elif lane.exclusive and (holder := self.workspace_holder(
                     busy_workspaces, lane.workspace_group, t.workspace, weight, now)) is not None:
                 what = ("is running" if holder.state != "queued" else
-                        "is a CI job's, which goes first, and is held" if holder.from_ci
+                        "is a CI job's, which goes first, and is held" if cfg.ci_first and holder.from_ci
                         else "has waited longest and is held")
                 if holder.state == "queued":
                     t.wait_key = "workspace-held"

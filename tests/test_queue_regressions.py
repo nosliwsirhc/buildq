@@ -48,6 +48,23 @@ class Verdicts(DaemonCase):
         self.now += 2
         self.assertIs(self.submit(**opts), first)
 
+    def test_a_rejected_service_does_not_discard_a_pass(self):
+        opts = dict(cwd=self.workdir(), source=SOURCE, reuse=True)
+        first = self.submit(**opts)
+        self.finish(first)
+        self.settle()
+        self.now += 40
+        rejected = self.submit(again=True, **opts)
+        self.runner.running.discard(rejected.id)
+        rejected.state = "starting"
+        rejected.launcher = mock.Mock()
+        rejected.launcher.poll.return_value = 1
+        self.daemon.check_starting(rejected, self.now + 1)
+        self.assertEqual(rejected.state, "failed")
+        self.assertIsNone(rejected.ran_in)
+        self.now += 2
+        self.assertIs(self.submit(**opts), first)
+
     def test_requests_must_agree_on_copies_and_restart_permission(self):
         for options in ({"slots": 2}, {"restartable": True}):
             for left, right in ((options, {}), ({}, options)):
@@ -76,6 +93,23 @@ class Verdicts(DaemonCase):
         first = self.submit(slots=3, **opts)
         self.assertIsNot(self.submit(slots=2, **opts), first)
         self.settle()
+
+    def test_a_different_pool_size_can_supersede_a_pass_only_on_failure(self):
+        opts = dict(argv=("cargo", "test"), cwd=self.workdir(), source=SOURCE)
+        first = self.submit(slots=2, **opts)
+        self.finish(first)
+        self.settle()
+        self.now += 40
+        other = self.submit(slots=3, **opts)
+        self.assertIsNot(other, first)
+        self.finish(other)
+        self.settle()
+        self.now += 40
+        self.assertIs(self.submit(slots=2, **opts), first)
+        self.finish(self.submit(slots=3, again=True, **opts), 1)
+        self.settle()
+        self.now += 40
+        self.assertEqual(self.submit(slots=2, **opts).state, "running")
 
     def test_an_interrupted_attempt_does_not_end_the_follow(self):
         d = self.daemon
@@ -111,9 +145,11 @@ class Verdicts(DaemonCase):
 
 
 class Outputs(DaemonCase):
-    def test_plain_manifest_and_explicit_target_share_a_lock(self):
+    @mock.patch.object(tools, "_cargo_config_target", return_value=None)
+    def test_plain_manifest_and_explicit_target_share_a_lock(self, _config):
         cwd = self.workdir()
         Path(cwd, "Cargo.toml").touch()
+        Path(cwd, "Cargo.lock").touch()
         plain = self.submit(cwd=cwd)
         explicit = self.submit(("cargo", "build", "--manifest-path", "Cargo.toml"), cwd=cwd)
         alias = self.submit(("cargo", "test", "--target-dir", "./target"), cwd=cwd)
@@ -140,7 +176,7 @@ class Outputs(DaemonCase):
         self.assertEqual(self.submit(argv).workspace, first.workspace)
         del self.daemon.cfg.env["CARGO_TARGET_DIR"]
         override = self.submit(argv, env={"CARGO_BUILD_TARGET_DIR": str(target)})
-        self.assertEqual(override.workspace, "target:" + os.path.join(override.cwd, "private"))
+        self.assertEqual(override.workspace, "target:" + os.path.realpath(os.path.join(override.cwd, "private")))
         self.assertEqual(override.state, "running")
 
     def test_explicit_config_file_uses_its_parent_directory_like_cargo(self):
@@ -149,12 +185,22 @@ class Outputs(DaemonCase):
         t = self.submit(("cargo", "build", "--config", "extra.toml"), cwd=cwd)
         self.assertEqual(t.workspace, "target:" + os.path.realpath(os.path.join(cwd, "..", "out")))
 
+        Path(cwd, "sub").mkdir()
+        cmd = ["cargo", "build", "--config"]
+        self.assertEqual(commands.workspace_of(cwd, {}, cmd + ["./extra.toml"]), t.workspace)
+        self.assertEqual(commands.workspace_of(cwd, {}, cmd + ["sub/../extra.toml"]),
+                         "target:" + os.path.realpath(os.path.join(cwd, "sub", "out")))
+
     def test_global_cargo_config_does_not_lock_unrelated_scripts(self):
         home, cwd = self.workdir(), self.workdir()
         Path(home, "config.toml").write_text('[build]\ntarget-dir="shared"\n')
-        env = {"CARGO_HOME": home}
+        # Ignore any real Cargo config above the temporary home.
+        config = os.path.join(home, "config.toml")
+        self.enterContext(mock.patch.object(os.path, "isfile", side_effect=lambda path: path == config))
+        env = {"CARGO_HOME": home, "HOME": self.tmp.name}
+        Path(self.tmp.name, "Cargo.toml").touch()
         first = commands.workspace_of(cwd, env, ["cargo", "build"])
-        self.assertTrue(first.startswith("target:"))
+        self.assertEqual(first, "target:" + str(Path(home).resolve().parent / "shared"))
         self.assertTrue(commands.workspace_of(cwd, env, ["make"]).startswith("tree:"))
         Path(cwd, "Cargo.toml").touch()
         self.assertEqual(commands.workspace_of(cwd, env, ["make"]), first)
@@ -164,17 +210,20 @@ class Outputs(DaemonCase):
         env = {"CARGO_TARGET_DIR": self.workdir()}
         for argv in (["go", "test"], ["ruff", "check"], ["uv", "run", "pytest"], ["python3", "-m", "pytest"],
                      ["python3", "-m", "unittest"], ["uv", "run", "ruff", "check"], ["clang-18", "a.c"],
-                     ["basedpyright"], ["buildah", "build"], ["docker", "build"], ["tsc", "--noEmit"]):
+                     ["basedpyright"], ["buildah", "build"], ["docker", "build"], ["tsc", "--noEmit"],
+                     ["npx", "--yes", "jest", "--watch=false"], ["pnpx", "eslint", "."],
+                     ["bunx", "vitest", "run"], ["pnpm", "exec", "tsc", "--noEmit"]):
             with self.subTest(argv=argv), mock.patch.dict(os.environ, {"HOME": self.tmp.name}):
                 self.assertTrue(commands.workspace_of(cwd, env, argv).startswith("tree:"))
-                self.assertNotIn(env["CARGO_TARGET_DIR"], commands.write_dirs_of(cwd, env, argv))
+                self.assertNotIn(os.path.realpath(env["CARGO_TARGET_DIR"]), commands.write_dirs_of(cwd, env, argv))
                 with mock.patch.object(commands, "existing_parent", wraps=commands.existing_parent) as parent:
                     self.assertEqual(commands.disk_paths_of(cwd, env, argv), [cwd])
                     parent.assert_called_once_with(cwd)
         self.assertTrue(commands.workspace_of(cwd, env, ["bash", "build.sh"]).startswith("target:"))
+        self.assertTrue(commands.workspace_of(cwd, env, ["pnpm", "run", "test"]).startswith("target:"))
 
     def test_disk_floor_applies_to_explicit_output_and_selected_copy(self):
-        target = self.workdir()
+        target = os.path.realpath(self.workdir())
         copy = target + "-2"
         os.mkdir(copy)
         self.daemon.cfg.disk_floor = 2 * GIB

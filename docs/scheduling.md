@@ -14,7 +14,7 @@ order and starts every build that fits:
 | Pressure | memory pressure (PSI `full avg10`) ≤ `mem_psi_block` when available memory is low (under twice `mem_floor` or a quarter of RAM); CPU pressure (`some avg10`) ≤ `cpu_psi_block` while a build runs (not for lanes with `waits_for_cpu = false`) |
 | Count | fewer than `max_jobs` builds run, not counting up to `extra_jobs` of its own lane |
 | Disk | every filesystem it writes to has at least `disk_floor` free (a size, or a percentage of that filesystem's size, such as `"20%"`): its directory's, its selected output folder's and `TMPDIR`'s, buildq's state directory's, and, for an image build (docker, podman, buildah), the container storage's (`container_storage`). This gates starts only: builds already running can still write below it. |
-| Workspace | in an exclusive lane, no other build of that lane or of its `workspace_group` runs in its workspace (its `CARGO_TARGET_DIR`, or its git worktree), and the workspace isn't held for a build of the group that goes first (one that has waited longest, or a CI job's with `ci_first`); they would only fight over the build directory |
+| Workspace | in an exclusive lane, no other build of that lane or of its `workspace_group` runs in its workspace (see [how buildq finds the output folder](#lanes)), and the workspace isn't held for a build of the group that goes first (one that has waited longest, or a CI job's with `ci_first`); they would only fight over the build directory |
 
 ## Order
 

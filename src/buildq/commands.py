@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from pathlib import PurePath
 import re
 import shlex
 
@@ -722,7 +723,8 @@ def _uses_tool(tool: str, args: list[str], names: frozenset[str]) -> bool:
             _, inner, is_module, _ = parsed
             if is_module:
                 return inner[0] in names
-            return _uses_tool(os.path.basename(inner[0]), inner[1:], names)
+            inner_tool = os.path.basename(inner[0])
+            return inner_tool != "uv" and _uses_tool(inner_tool, inner[1:], names)
     return False
 
 
@@ -964,6 +966,8 @@ def status_context(argv: list[str], cwd: str, repo: str | None = None, name: str
 
 def _cargo_output(tool: str, args: list[str], cwd: str, env: dict) -> str | None:
     """Resolve output for Cargo and scripts that may invoke it in a Rust checkout."""
+    if tool in ("npx", "pnpx", "bunx", "pnpm"):
+        tool, args = sure_tool_and_args([tool, *args])
     if tool == "cargo":
         return tools._cargo_target_dir(args, cwd, env)
     if tool in tools.APPLE_TOOLS or _uses_tool(tool, args, NON_CARGO_TOOLS) or _uses_direct_cc(tool, args):
@@ -973,7 +977,11 @@ def _cargo_output(tool: str, args: list[str], cwd: str, env: dict) -> str | None
         return os.path.join(cwd, target)
     # Don't assign every script on the machine to a user's global Cargo target.
     # A script in a Rust checkout may still invoke Cargo in that checkout.
-    if tools._find_marker_root(cwd, ("Cargo.toml", "Cargo.lock"), limit=len(cwd.split(os.sep))):
+    # A stray manifest at home or / doesn't make every script a Cargo build.
+    directory = PurePath(os.path.abspath(cwd))
+    home = PurePath(env.get("HOME") or os.path.expanduser("~"))
+    depth = len(directory.relative_to(home).parts) if directory.is_relative_to(home) else len(directory.parents)
+    if tools._find_marker_root(cwd, ("Cargo.toml", "Cargo.lock"), limit=depth):
         return tools._cargo_target_dir([], cwd, env)
     return None
 
