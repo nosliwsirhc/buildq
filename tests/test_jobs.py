@@ -1749,11 +1749,15 @@ class AppleBuilds(DaemonCase):
     def test_probes_interactive_tools_and_exports_remain_direct(self):
         shim = client.shim_classifier()
         for args in (["swift", "run"], ["swift", "build", "--show-bin-path"], ["swiftc", "-"],
-                     ["xcrun", "--find", "swift"], ["xcrun", "simctl", "list"], ["xcrun", "notarytool", "submit"],
+                     ["swift", "test", "--show-codecov-path"], ["swift", "test", "--show-code-coverage-path"],
+                     ["swift", "test", "--show-coverage-path"], ["xcrun", "--find", "swift"],
+                     ["xcrun", "simctl", "list"], ["xcrun", "notarytool", "submit"],
                      ["xcodebuild", "-create-xcframework"], ["xcodebuild", "-find-executable", "clang"],
                      ["xcodebuild", "-find-library", "z"], ["xcodebuild", "-showBuildSettings"], ["xcodebuild", "-exportArchive"], ["xcodebuild", "-version"]):
             self.assertFalse(shim.heavy(args[0], args[1:]), args)
             self.assertIsNone(tools.rewrite_argv_for(args[0], args, 0, 3, None, False))
+        with mock.patch.object(shim.os, "getppid", side_effect=AssertionError("unexpected parent scan")):
+            self.assertTrue(shim.passed_through("xcrun", ["simctl", "list"]))
         for action in ("clean", "archive", "build", "test", "test-without-building"):
             self.assertTrue(shim.heavy("xcodebuild", [action]))
         self.assertNotIn("sensitive", commands.redacted_label(["xcodebuild", "archive",

@@ -274,13 +274,16 @@ def heavy(tool: str, args: list[str]) -> bool:
     return False
 
 
-def passed_through() -> bool:
+def passed_through(tool: str, args: list[str]) -> bool:
     """CI jobs and editors run their tools directly: CI has its own runners' limits, and an editor
     kills and restarts its checks far too often to queue them."""
     if os.environ.get("BUILDQ_SHIM") == "off":
         return True
     # A GitHub Actions job, not merely CI=true (which people set to turn watch modes off).
     if os.environ.get("GITHUB_ACTIONS") and os.environ.get("RUNNER_NAME"):
+        return True
+    # Skip the process-tree scan for light commands, particularly frequent xcrun probes.
+    if not heavy(tool, args):
         return True
     pid = os.getppid()
     if sys.platform == "darwin":  # no /proc: one `ps` listing of every process's parent and name
@@ -386,7 +389,7 @@ def main() -> int:
     if tool is None:
         print(f"buildq-shim: no {name} on PATH besides this shim", file=sys.stderr)
         return 127
-    if not passed_through() and heavy(name, args):
+    if not passed_through(name, args):
         buildq = os.environ.get("BUILDQ_BIN") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "buildq")
         queued = [sys.executable, buildq, "run", "--"]
         build_first = build_then_run(name, args)

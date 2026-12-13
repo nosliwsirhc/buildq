@@ -1643,7 +1643,9 @@ def apple_action(tool: str, args: list[str]) -> str | None:
     if not driver or {"-h", "--help", "-help", "--version"} & set(rest):
         return None
     if driver == "swift":
-        return rest[0] if rest[:1] in (["build"], ["test"]) and "--show-bin-path" not in rest else None
+        if {"--show-bin-path", "--show-codecov-path", "--show-code-coverage-path", "--show-coverage-path"}.intersection(rest):
+            return None
+        return rest[0] if rest[:1] in (["build"], ["test"]) else None
     if driver == "swiftc":
         if "-" in rest or {"-version", "-frontend", "-print-target-info", "-print-resource-dir",
                            "-print-supported-features", "-driver-print-jobs"} & set(rest):
