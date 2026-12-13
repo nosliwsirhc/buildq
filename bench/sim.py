@@ -1454,15 +1454,16 @@ def hashed(prefix: str, word: str) -> str:
 PUBLIC_WORDS = frozenset("""build test check clippy run bench doc fmt nextest install ci exec x lint eslint
     vitest tsc typecheck unittest pytest discover buildx compose image make ninja all b c d r t
     assemble compile ast-check build-exe build-lib build-obj test-obj cc c++ mypy pyright basedpyright
-    vet generate publish pack restore clean""".split())
+    vet generate publish pack restore clean build-for-testing test-without-building archive analyze
+    docbuild installhdrs installsrc""".split())
 # Tools an anonymized trace names (a command's first word); any other first word is hashed.
 # (The daemon's shells and interpreters are among them: honors_grant and the lane rules read the tool.)
 PUBLIC_TOOLS = frozenset("""cargo rustc pnpm npm npx pnpx yarn bun bunx node deno vite vitest tsc vue-tsc
     eslint playwright storybook python python3 pytest py.test mypy pyright basedpyright uv dotnet msbuild
     make gmake ninja cmake ctest zig gcc g++ clang clang++ cc c++ docker podman buildah bash sh zsh dash
-    ksh fish ruby perl git go gradle gradlew mvn java""".split())
+    ksh fish ruby perl git go gradle gradlew mvn java xcodebuild xcrun swift swiftc""".split())
 PUBLIC_TOOL = re.compile(r"python[23](\.\d+)?|(?:gcc|g\+\+|clang|clang\+\+|cc|c\+\+)-\d+")  # versioned tools
-PUBLIC_LANES = frozenset("default heavy check web dotnet image python-tests ci".split())
+PUBLIC_LANES = frozenset("default heavy check web dotnet image python-tests ci apple tests archive simulator".split())
 
 
 PLAIN_OPTION = re.compile(r"--?[A-Za-z0-9][A-Za-z0-9_-]*")  # an option's name and nothing else
@@ -1485,10 +1486,13 @@ PUBLIC_OPTIONS = frozenset("""--release --profile --lib --bins --tests --benches
     --test-model --test-action --script --script-new-process --add-notes --track --group --submit
     --extra-submit --submit-index --http-header --http1.0 --tomorrow-tag --overwrite --test-command
     -race -tags -exec -toolexec -vettool -fuzz -fuzztime -fuzzminimizetime -coverprofile -cpuprofile
-    -memprofile -blockprofile -mutexprofile -trace -outputdir""".split())
+    -memprofile -blockprofile -mutexprofile -trace -outputdir -sdk -scheme -configuration -filelist -parallel-testing-enabled""".split())
 COUNT_OPTIONS = frozenset({"-j", "--jobs", "-l", "--load-average", "--test-threads"})
 KNOWN_VALUES = {"--profile": frozenset({"dev", "release", "test", "bench"}),
                 "--target": frozenset({"all", "test", "check", "ALL_BUILD"}),
+                "-parallel-testing-enabled": frozenset({"YES", "NO"}),
+                "-sdk": frozenset("macosx iphoneos iphonesimulator appletvos appletvsimulator watchos "
+                                  "watchsimulator xros xrsimulator".split()),
                 "--configuration": frozenset({"Debug", "Release"}),
                 "-c": frozenset({"Debug", "Release"})}
 TOOLCHAINS = frozenset({"+stable", "+beta", "+nightly"})  # cargo +nightly test

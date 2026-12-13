@@ -443,6 +443,12 @@ class Export(SimCase):
                     ["go", "test", "-race", "-tags", "b,a", "-p", "4", "./cmd/secret"],
                     ["go", "vet", "./..."],
                     ["go", "generate", "./..."],
+                    ["xcodebuild", "-scheme", "test", "-destination", "platform=iOS Simulator,id=secret", "build"],
+                    ["xcrun", "--sdk", "macosx", "xcodebuild", "archive", "-scheme", "Secret Name"],
+                    ["xcodebuild", "test-without-building", "-testProductsPath", "secret.xctestproducts"],
+                    ["xcodebuild", "test-without-building", "-parallel-testing-enabled", "NO"],
+                    ["swift", "test", "-c", "release"],
+                    ["swiftc", "Secret.swift"],
                     ["go", "run", "./cmd/secret"]):
             key_words = bq_commands.command_words(raw)
             exported = " ".join(key_words).split()  # as metrics.db stores and sim.export_builds splits it
@@ -454,6 +460,8 @@ class Export(SimCase):
             self.assertEqual(bq_tools.honors_grant_for(anon[0], anon[1:]),
                              bq_tools.honors_grant_for(raw[0], raw[1:]), (raw, exported, anon))
         key = lambda argv: bq_commands.command_words(sim.anonymous_argv(argv))  # noqa: E731
+        walk = ["xcodebuild", "test-without-building", "-parallel-testing-enabled"]
+        self.assertNotEqual(key(walk + ["YES"]), key(walk + ["NO"]))
         self.assertNotEqual(key(["cargo", "test", "--doc"]), key(["cargo", "test"]))  # two histories, as in the database
         self.assertNotEqual(key(["dotnet", "test", "--project", "App.Tests", "-c", "Debug"]),
                             key(["dotnet", "test", "--project", "App.Tests", "-c", "Release"]))

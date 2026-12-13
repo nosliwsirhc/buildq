@@ -3,7 +3,7 @@
 """buildq-shim: send heavy commands through buildq without anyone having to remember to.
 
 Install it as links named after the tools (cargo, pnpm, npm, npx, yarn, make, gmake, ninja, dotnet,
-cmake, ctest, zig, gradle, bun, bunx) in a directory that comes first on PATH (`./install.sh --shims`). Each
+cmake, ctest, zig, gradle, bun, bunx, xcodebuild, swift, swiftc, xcrun) in a directory that comes first on PATH (`./install.sh --shims`). Each
 link runs this program, which finds the real tool further down PATH and then:
 
   - runs a heavy invocation as `buildq run -- <the real tool> ARGS...`: it waits its turn, its
@@ -48,6 +48,8 @@ CARGO_LIGHT = CARGO_OWN_LIGHT | CARGO_TOOLS_LIGHT
 JS_SCRIPT_PREFIXES = ("build", "test", "typecheck", "type-check", "check", "lint", "e2e", "verify", "storybook:build",
                       "build-storybook", "test-storybook", "ci")
 import re
+
+BUILDQ_BIN = os.environ.get("BUILDQ_BIN") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "buildq")
 
 # make targets that start something long-running (a dev server, containers) or just tidy up.
 MAKE_LIGHT_TARGET = re.compile(r"(^|[-_:.])(dev|watch|up|down|serve|server|start|run|stop|help|clean|shell|logs|"
@@ -164,6 +166,22 @@ def never_builds(tool: str, args: list[str]) -> bool:
 
 
 def heavy(tool: str, args: list[str]) -> bool:
+    if tool in ("xcodebuild", "swift", "swiftc", "xcrun"):
+        # Common SDK lookups and version checks don't need the CLI or a daemon.
+        if (tool == "xcrun" and not {"swift", "swiftc", "xcodebuild"}.intersection(args)
+                or args[:1] in (["--version"], ["-version"], ["--find"], ["-find"], ["-f"])):
+            return False
+        # Use the same driver parser as the daemon. Other shims pay no package import cost.
+        if "buildq" not in sys.modules:
+            # Let the configured launcher select the same source or installed release as the CLI.
+            import runpy
+            try:
+                runpy.run_path(BUILDQ_BIN)
+            except (ImportError, OSError) as error:
+                print(f"buildq-shim: cannot load buildq ({error}). Check the installation.", file=sys.stderr)
+                raise SystemExit(1) from error
+        from buildq import tools
+        return tools.apple_action(tool, args) is not None
     if tool == "ctest":
         # Checked before INFO and watching(): `-V` is verbose (heavy), and `-R watch` is a test regex.
         if any(a in ("-N", "--show-only", "--list-presets", "--print-labels", "--help", "-h", "-H",
@@ -258,13 +276,16 @@ def heavy(tool: str, args: list[str]) -> bool:
     return False
 
 
-def passed_through() -> bool:
+def passed_through(tool: str, args: list[str]) -> bool:
     """CI jobs and editors run their tools directly: CI has its own runners' limits, and an editor
     kills and restarts its checks far too often to queue them."""
     if os.environ.get("BUILDQ_SHIM") == "off":
         return True
     # A GitHub Actions job, not merely CI=true (which people set to turn watch modes off).
     if os.environ.get("GITHUB_ACTIONS") and os.environ.get("RUNNER_NAME"):
+        return True
+    # Skip the process-tree scan for light commands, particularly frequent xcrun probes.
+    if not heavy(tool, args):
         return True
     pid = os.getppid()
     if sys.platform == "darwin":  # no /proc: one `ps` listing of every process's parent and name
@@ -370,9 +391,8 @@ def main() -> int:
     if tool is None:
         print(f"buildq-shim: no {name} on PATH besides this shim", file=sys.stderr)
         return 127
-    if not passed_through() and heavy(name, args):
-        buildq = os.environ.get("BUILDQ_BIN") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "buildq")
-        queued = [sys.executable, buildq, "run", "--"]
+    if not passed_through(name, args):
+        queued = [sys.executable, BUILDQ_BIN, "run", "--"]
         build_first = build_then_run(name, args)
         if build_first is not None:
             # Build in the queue, then run the program here: it may read stdin, and it may run for

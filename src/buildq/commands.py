@@ -263,6 +263,13 @@ def repo_name(cwd: str) -> str:
         return os.path.basename(top)
 
 
+APPLE_SDKS = {
+    "macOS": "macosx", "iOS": "iphoneos", "iOS Simulator": "iphonesimulator",
+    "tvOS": "appletvos", "tvOS Simulator": "appletvsimulator", "watchOS": "watchos",
+    "watchOS Simulator": "watchsimulator", "visionOS": "xros", "visionOS Simulator": "xrsimulator",
+}
+
+
 def command_words(argv: list[str], labels: "frozenset[str] | tuple" = ()) -> list[str]:
     t = strip_wrappers(argv)
     if not t:
@@ -272,9 +279,19 @@ def command_words(argv: list[str], labels: "frozenset[str] | tuple" = ()) -> lis
         t = t[: t.index("--")]
     if not t:
         return ["?"]
+    # Only a known SDK reaches the key. Device names and IDs stay private.
+    sdk = ""
+    tool = os.path.basename(t[0])
+    if tool in tools.APPLE_TOOLS and tools.apple_action(tool, t[1:]):
+        _, offset, own = tools.apple_driver(tool, t[1:])
+        for entry in option_values(t[1:1 + offset] + own, {"-destination", "-sdk", "--sdk"}):
+            target = re.search(r"(?:^|[/,])platform=([^,]+)", entry)
+            if target:
+                sdk = APPLE_SDKS.get(target[1], sdk)
+            elif (family := re.sub(r"[0-9.]+$", "", entry)) in APPLE_SDKS.values():
+                sdk = family
     # Nothing that could hold a credential reaches a key, not even through basename().
     t = [t[0]] + tools.redact_args(t[1:])
-    tool = os.path.basename(t[0])
     rest = t[1:]
     matched = tools.words_for(tool, rest, labels)
     if matched is not None:
@@ -315,6 +332,8 @@ def command_words(argv: list[str], labels: "frozenset[str] | tuple" = ()) -> lis
             words += module + [os.path.basename(p) for p in pos[:1]]
     else:
         words = [tool] + [os.path.basename(p) for p in positionals(rest)[:2]]
+    if sdk:
+        words.extend(["-sdk", sdk])
     # Keys are logged and kept; nothing that could be a secret goes into one.
     return [w if all(SAFE_WORD.match(part) and not TOKEN_LIKE.match(part) for part in w.split(" ")) else "…"
             for w in words]
@@ -950,7 +969,11 @@ def workspace_of(cwd: str, env: dict, argv: list[str] | None = None) -> str:
         stripped, eff_cwd, eff_env = effective_context(argv, cwd, env)
         if stripped:
             tool, args = os.path.basename(stripped[0]), stripped[1:]
-    if tool == "cargo":
+    if tool in tools.APPLE_TOOLS and tools.apple_driver(tool, args)[0]:
+        output = tools.apple_output(tool, args, eff_cwd)
+        if output:
+            return "apple:" + output
+    elif tool == "cargo":
         target = tools._cargo_target_dir(args, eff_cwd, eff_env, require_explicit=True)
         if target:
             return "target:" + os.path.realpath(target)
@@ -1006,11 +1029,14 @@ def disk_paths_of(cwd: str, env: dict, argv: list[str] | None = None) -> list[st
     """Where a build writes: its directory, its CARGO_TARGET_DIR and its TMPDIR, as far as they
     exist (or their nearest existing parent), each filesystem once."""
     if argv:
-        _, eff_cwd, eff_env = effective_context(argv, cwd, env)
+        stripped, eff_cwd, eff_env = effective_context(argv, cwd, env)
     else:
-        eff_cwd, eff_env = cwd, env
+        stripped, eff_cwd, eff_env = [], cwd, env
+    output = None
+    if stripped and os.path.basename(stripped[0]) in tools.APPLE_TOOLS:
+        output = tools.apple_output(os.path.basename(stripped[0]), stripped[1:], eff_cwd)
     paths, devices = [], set()
-    for raw in (eff_cwd, eff_env.get("CARGO_TARGET_DIR"), eff_env.get("TMPDIR")):
+    for raw in (eff_cwd, eff_env.get("CARGO_TARGET_DIR"), eff_env.get("TMPDIR"), output):
         if not raw:
             continue
         path = os.path.abspath(os.path.join(eff_cwd, raw))
@@ -1053,7 +1079,13 @@ def redacted_label(argv: list[str], limit: int = 300) -> str:
     """The command for display, with NAME=value assignments, secret-looking options and words, and
     passwords in URLs hidden."""
     shown = []
+    hide_next = False
     for arg in argv:
+        if hide_next:
+            shown.append("…")
+            hide_next = False
+            continue
+        hide_next = arg in {"-authenticationKeyPath", "-authenticationKeyID", "-authenticationKeyIssuerID"}
         arg = re.sub(r"(^|\s)([A-Za-z_][A-Za-z0-9_]*)=\S*", r"\1\2=…", arg)
         arg = SECRET_OPTION.sub(r"\1…", arg)
         if TOKEN_LIKE.match(arg):
