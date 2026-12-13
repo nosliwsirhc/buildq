@@ -469,7 +469,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
         source = commands.sane_source(msg.get("source"))
         if source and source.get("repo") and commands.paths_inside(argv, cwd, source["repo"], job_env):
             settings = [t.timeout, t.umask, t.rlimits, t.cores_given, t.mem_given, self.cfg.env,
-                        t.slots, t.restartable]
+                        t.slots > 1, t.restartable]
             t.source, t.dedupe = source, commands.dedupe_key(source, argv, cwd, lane_name, env, settings)
         elif source:
             t.source = source  # shown, but a command that reaches outside the tree matches nothing
@@ -506,9 +506,9 @@ class Daemon(GitHubMixin, SchedulerMixin):
         job_env["BUILDQ_JOB"] = tid
         job_env.pop("BUILDQ_SLOT", None)  # a caller's own (it ran in a copy): set again at start if this has slots
         job_env["BUILDQ_TICKET"] = tid
-        target = t.workspace[len("target:"):] if t.workspace.startswith("target:") else None
+        target = t.workspace[len("target:"):] if t.workspace.startswith("target:") else ""
         # A slotted target is checked separately, after offer_slot chooses the actual copy.
-        t.disk_paths = commands.disk_paths_of(cwd, job_env, argv, target="" if target and t.workspace_base else target)
+        t.disk_paths = commands.disk_paths_of(cwd, job_env, argv, target="" if t.workspace_base else target)
         t.write_dirs = commands.write_dirs_of(cwd, job_env, argv, target=target)
         try:
             os.makedirs(t.dir)
@@ -547,7 +547,11 @@ class Daemon(GitHubMixin, SchedulerMixin):
         joins it), or, for a plain check or with --reuse, one that passed on the same source within
         reuse_window, with its source checked unchanged at its start and end."""
         same = [x for x in self.tickets.values() if x.dedupe == t.dedupe and not x.source_changed]
-        live = [x for x in same if x.state not in FINISHED and not x.cancel_requested and not x.shed_error]
+        # Only explicit --reuse accepts a verdict from another size of the same
+        # pool. Fixed-output requests never match a pooled job, even with --reuse.
+        reuse = msg.get("reuse")
+        live = [x for x in same if x.state not in FINISHED and not x.cancel_requested and not x.shed_error
+                and (x.slots == t.slots or reuse is True)]
         if live:
             x = live[0]
             if not t.attached:
@@ -562,13 +566,15 @@ class Daemon(GitHubMixin, SchedulerMixin):
             self.submit_outcome = {"joined": True}
             common.log(f"{x.id} is already {x.state} for the same command on the same source; a new submission joins it")
             return x
-        # A failed rerun supersedes an older pass. On a tie prefer running again.
-        last = max((x for x in same if x.state in FINISHED and x.ended),
+        # A queued cancellation or preparation failure never ran. Once launched,
+        # any newer unsuccessful attempt supersedes a pass, including a timeout.
+        last = max((x for x in same if x.state in FINISHED and x.ended
+                    and (x.ran_in is not None or x.exit is not None)),
                    key=lambda x: (x.ended, x.submitted, x.state != "succeeded"), default=None)
         if (last is None or last.state != "succeeded" or not last.source_verified
+                or (last.slots != t.slots and reuse is not True)
                 or now - last.ended > self.cfg.reuse_window):
             return None
-        reuse = msg.get("reuse")
         if reuse is True or (reuse is None and commands.reusable_check(t.argv)):
             self.submit_outcome = {"reused": True}
             common.log(f"{last.id} passed the same command on the same source {now - last.ended:.0f}s ago; "
@@ -1250,7 +1256,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
         self.save(t)
         self.broadcast(t, now)
         self.run_hooks(t, now)
-        if t.dedupe and t.state in ("succeeded", "failed") and not t.source_changed:
+        if t.dedupe and t.exit is not None and t.state in ("succeeded", "failed") and not t.source_changed:
             self.check_source(t, "end", now)
         self.record_outcome(t, wall)
         try:

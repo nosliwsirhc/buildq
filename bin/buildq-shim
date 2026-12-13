@@ -169,15 +169,18 @@ def never_builds(tool: str, args: list[str]) -> bool:
     return sub[0] in CARGO_OWN_LIGHT
 
 
-def load_buildq() -> None:
+def load_buildq(*, optional: bool = False) -> bool:
     if "buildq" not in sys.modules:
         # Let the configured launcher select the same source or installed release as the CLI.
         import runpy
         try:
             runpy.run_path(BUILDQ_BIN)
-        except (ImportError, OSError) as error:
+        except (ImportError, OSError, SyntaxError) as error:
+            if optional:
+                return False
             print(f"buildq-shim: cannot load buildq ({error}). Check the installation.", file=sys.stderr)
             raise SystemExit(1) from error
+    return "buildq" in sys.modules
 
 
 def heavy(tool: str, args: list[str]) -> bool:
@@ -297,7 +300,8 @@ def passed_through(tool: str, args: list[str]) -> bool:
         return True
     if os.environ.get("BUILDQ_JOB"):
         # A stale ID in a terminal is not proof. Check the cgroup or live supervisor ancestry.
-        load_buildq()
+        if not load_buildq(optional=True):
+            return False  # let the regular client verify the job
         from buildq.client import inside_a_build
         if inside_a_build():
             return True
@@ -361,9 +365,9 @@ def build_then_run(tool: str, args: list[str]) -> list[str] | None:
             # `dotnet run` takes `--project <path>` or `-p <path>` (while `-p <Name>=<Value>` and
             # `-p:<Name>=<Value>` are MSBuild properties); `dotnet build` takes `<path>` positionally
             # and accepts `-p:<Name>=<Value>` and `--no-restore`.
-            flag, equals, _ = a.partition("=")
+            flag = re.split("[:=]", a, maxsplit=1)[0]
             if flag in ("--launch-profile", "-lp", "--environment", "-e"):
-                skip = not equals
+                skip = a == flag
             elif flag == "--no-launch-profile":
                 continue
             elif a == "--project" and idx + 1 < len(raw):

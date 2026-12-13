@@ -477,7 +477,8 @@ class Follower:
         if (not self.quiet and self.row["state"] == "running" and self.row.get("memory_stall")
                 and attempt != self.stall_attempt):
             self.stall_attempt = attempt
-            note(f"workers have waited on memory for {self.row['mem_wait_some']:.0f}s after crossing "
+            wait = common.sane_count(self.row.get("mem_wait_some")) or 0
+            note(f"workers have waited on memory for {wait:.0f}s after crossing "
                  "the soft limit. The build continues. If this recurs, split the work into smaller jobs.")
 
     def handle(self, message: dict) -> None:

@@ -75,8 +75,7 @@ starts and as it ends; a build whose tree changed meanwhile says so, and matches
 A submission of the same command on the same source, from the same directory, in the same lane,
 environment (less variables that only differ between sessions, such as terminal and agent-session
 ids, with secrets counted as a hash) and settings (timeout, cores, memory, umask, limits,
-workspace copies and restart permission), whose
-arguments name no path outside the tree:
+workspace copies and restart permission), whose arguments name no path outside the tree:
 
 - joins the build if one is queued or running: it gets that ticket and follows it. A shared build
   stops only when nobody waits for it any more: a dropped-off submission waits until the build ends,
@@ -85,7 +84,9 @@ arguments name no path outside the tree:
   others wait for. A resent submission gets the same answer it got the first time. A
   joiner's `--notify` runs when it ends;
 - reuses a verified pass within `reuse_window` (2 hours) only if it is the latest matching result.
-  A failed rerun supersedes an earlier pass. Automatic reuse covers cargo
+  A newer run that fails, times out, is cancelled or is lost supersedes an earlier pass.
+  Requests cancelled in the queue or rejected before launch leave that pass intact.
+  Automatic reuse covers cargo
   check, clippy, test or `nextest run`, dotnet test, `go vet`, `zig test` or `zig ast-check`, `gcc`/`g++`/
   `clang`/`clang++`/`cc`/`c++` with `-fsyntax-only`, `pytest`, `mypy`, `pyright`/`basedpyright`,
   `python -m unittest`/`pytest`/`mypy`/`pyright`, `uv run --no-sync <check>` (explicit `--no-sync`
@@ -117,6 +118,11 @@ arguments name no path outside the tree:
   script runs again, with a note that it passed before: its output may have changed or gone since,
   and a script might do anything. `--reuse` takes the earlier pass for those too;
 - never matches a failure, a cancelled or stopped build, or a build without a source record.
+
+When a command uses multiple interchangeable workspaces, explicit `--reuse` accepts
+the result from a different pool size. For example, a retry with two copies can follow
+a job already running with three. Otherwise the counts must match. A single-workspace
+request always stays separate from a multi-copy request.
 
 `--again` runs it regardless.
 

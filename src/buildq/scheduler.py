@@ -59,9 +59,7 @@ class SchedulerMixin:
         queued_time = t.wait_total + max(0.0, now - (t.queued_at or t.submitted))  # (its queued time, not its runs)
         overdue = (self.cfg.ci_first and not passes and not self.yielding(t, now)
                    and (queued_time >= 3 * self.cfg.starve_seconds or t.requeues > t.ci_stops))
-        room_ready = (t.from_ci and not passes and t.id in self.room_made
-                      and now - self.room_made[t.id] < self.ROOM_PAUSE)
-        due = self.ci_due(t, now) or room_ready
+        due = self.ci_turn(t, now)
         long = overdue and not t.from_ci and queued_time >= CI_LONG_WAITS * self.cfg.starve_seconds
         return (not long, not due, t.submitted if due else 0.0, not overdue, not starving)
 
@@ -139,10 +137,18 @@ class SchedulerMixin:
         lane = self.cfg.lanes.get(t.lane)
         return not (lane and lane.may_pass_held) and now - t.submitted >= self.cfg.ci_deadline
 
+    def ci_turn(self, t: Ticket, now: float) -> bool:
+        """The deadline passed or the queue recently made room for this CI job."""
+        if self.ci_due(t, now):
+            return True
+        if not (t.from_ci and self.cfg.ci_first and t.id in self.room_made):
+            return False
+        return (now - self.room_made[t.id] < self.ROOM_PAUSE and not self.yielding(t, now)
+                and not self.lane(t.lane).may_pass_held)
+
     def full_hold(self, t: Ticket, now: float) -> bool:
         """A promised turn protects both its capacity and its workspace from faster lanes."""
-        return (self.waited_out(t, now) or self.ci_due(t, now)
-                or (t.from_ci and t.id in self.room_made and now - self.room_made[t.id] < self.ROOM_PAUSE))
+        return self.waited_out(t, now) or self.ci_turn(t, now)
 
     def starving(self, t: Ticket, now: float) -> bool:
         """It has waited out its turn, or (with ci_first) it comes from a CI job, which has a time
@@ -832,7 +838,7 @@ class SchedulerMixin:
             elif lane.exclusive and (holder := self.workspace_holder(
                     busy_workspaces, lane.workspace_group, t.workspace, weight, now)) is not None:
                 what = ("is running" if holder.state != "queued" else
-                        "is a CI job's, which goes first, and is held" if not self.full_hold(holder, now)
+                        "is a CI job's, which goes first, and is held" if holder.from_ci
                         else "has waited longest and is held")
                 if holder.state == "queued":
                     t.wait_key = "workspace-held"

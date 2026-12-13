@@ -340,10 +340,12 @@ def _downgrade_old_make_fifo(argv: list[str], cwd: str, env: dict[str, str], job
         rest, removed = re.subn(ours, "", options)
         if removed:
             if rest.strip() or assignments is not None:
-                env["CARGO_MAKEFLAGS"] = rest.strip() + (f" -- {assignments}" if assignments is not None else "")
+                tail = f" -- {assignments}" if assignments is not None else ""
+                env["CARGO_MAKEFLAGS"] = (rest.strip() + tail).lstrip()
             else:
                 env.pop("CARGO_MAKEFLAGS", None)
-            env.setdefault("CARGO_BUILD_JOBS", fixed_j)
+            if not env.get("CARGO_BUILD_JOBS"):
+                env["CARGO_BUILD_JOBS"] = fixed_j
     if directory:
         try:
             common.write_json(os.path.join(directory, "make_fixed.json"), {"granted": int(fixed_j)})

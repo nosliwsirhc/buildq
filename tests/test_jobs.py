@@ -1443,7 +1443,8 @@ class ShimRules(unittest.TestCase):
         self.assertTrue(self.shim.heavy("npx", ["jest", "--watchAll=0"]))
         self.assertFalse(self.shim.heavy("npx", ["jest", "--watchAll=true"]))
         args = ["run", "--launch-profile", "Dev", "--environment", "A=1", "-lp=Other", "-e", "B=2",
-                "--no-launch-profile", "--project", "app.csproj", "--no-restore", "--", "--program-flag"]
+                "--launch-profile:Dev", "-lp:Dev", "-e:C=3", "--environment:VAR=1", "--no-launch-profile",
+                "--project", "app.csproj", "--no-restore", "--", "--program-flag"]
         self.assertEqual(self.shim.build_then_run("dotnet", args), ["build", "app.csproj", "--no-restore"])
         self.assertEqual(args[-1], "--program-flag")
 
@@ -1452,6 +1453,8 @@ class ShimRules(unittest.TestCase):
              mock.patch.object(client, "inside_a_build", return_value=True) as inside:
             self.assertTrue(self.shim.passed_through("cargo", ["run"]))
             inside.assert_called_once()
+            with mock.patch.object(self.shim, "load_buildq", return_value=False):
+                self.assertFalse(self.shim.passed_through("cargo", ["run"]))
             inside.return_value = False
             with mock.patch.object(os, "getppid", return_value=1):
                 self.assertFalse(self.shim.passed_through("cargo", ["run"]))

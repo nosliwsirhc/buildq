@@ -282,9 +282,11 @@ has the room.
 
 An exclusive lane (the default) runs one build per workspace. Cargo builds with the same
 target directory share a workspace, including plain builds and explicit manifests. Buildq
-checks `--target-dir`, `--config`, `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, and
+checks `--target-dir`, `CARGO_TARGET_DIR`, `--config`, `CARGO_BUILD_TARGET_DIR`, and
 `build.target-dir` in Cargo config files before looking for the default `target` folder.
-It looks up config from the invoking directory. Scripts can share the Cargo lock. Tools
+It looks up config from the invoking directory. Cargo treats a path in a config file as
+relative to the parent of the folder containing that file, including with `--config FILE`.
+Scripts can share the lock when given a target or run in a Rust checkout. Tools
 such as Go, Ruff and pytest ignore an inherited Cargo lock. The fallback is the git worktree.
 
 Exclusive lanes with the same `workspace_group` share that rule. A lane's group is its

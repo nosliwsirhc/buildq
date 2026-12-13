@@ -248,16 +248,20 @@ def _cargo_config_target(cwd: str, env: dict, overrides: list[str]) -> str | Non
             pass  # leave configuration diagnostics to Cargo
         return None
 
+    # Cargo reads its dedicated variable before resolving the build.target-dir setting.
+    if env.get("CARGO_TARGET_DIR"):
+        return os.path.join(cwd, env["CARGO_TARGET_DIR"])
     for value in reversed(overrides):
         target = target_from(value, inline=True) if "=" in value else target_from(os.path.join(cwd, value))
         if target:
             return target
-    target = env.get("CARGO_TARGET_DIR") or env.get("CARGO_BUILD_TARGET_DIR")
+    target = env.get("CARGO_BUILD_TARGET_DIR")
     if target:
         return os.path.join(cwd, target)
-    home = env.get("CARGO_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".cargo")
+    # Use the submitted job's home. A daemon or replay host may have its own config.
+    home = env.get("CARGO_HOME") or (os.path.join(env["HOME"], ".cargo") if env.get("HOME") else None)
     directory = os.path.abspath(cwd)
-    while True:
+    while directory or home:
         folder = os.path.join(directory, ".cargo") if directory else os.path.join(cwd, home)
         path = os.path.join(folder, "config")
         target = target_from(path if os.path.isfile(path) else path + ".toml")
@@ -265,6 +269,7 @@ def _cargo_config_target(cwd: str, env: dict, overrides: list[str]) -> str | Non
             return target
         parent = os.path.dirname(directory)
         directory = parent if directory != parent else ""
+    return None
 
 
 def _cargo_target_dir(args: list[str], cwd: str, env: dict) -> str | None:

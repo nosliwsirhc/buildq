@@ -78,6 +78,9 @@ class History:
             peaks[day] = record
         for old in [d for d in peaks if d < day - self.PEAK_DAYS]:
             del peaks[old]
+        killed = self.last_oom.get(key)
+        if killed and killed["t"] // 86400 < day - self.PEAK_DAYS:
+            del self.last_oom[key]
         while len(self.by_key) > self.max_keys:
             gone, _ = self.by_key.popitem(last=False)
             self.peaks.pop(gone, None)
@@ -86,11 +89,12 @@ class History:
     def _retained(self, key: str) -> list[dict]:
         recent = list(self.by_key.get(key, ()))
         seen = {id(r) for r in recent}
-        retained = [r for r in self.peaks.get(key, {}).values() if id(r) not in seen] + recent
+        peaks = self.peaks.get(key, {})
+        retained = [r for r in peaks.values() if id(r) not in seen]
         killed = self.last_oom.get(key)
-        if killed and killed not in retained:
-            retained.insert(0, killed)
-        return retained
+        if killed and id(killed) not in seen and peaks.get(int(killed["t"] // 86400)) is not killed:
+            retained.append(killed)
+        return retained + recent
 
     def _bound(self) -> int:
         return 1000 + 2 * sum(len(self._retained(k)) for k in self.by_key)

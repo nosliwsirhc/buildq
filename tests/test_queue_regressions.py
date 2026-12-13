@@ -31,6 +31,23 @@ class Verdicts(DaemonCase):
         self.now += 40
         self.assertIs(self.submit(args, cwd=cwd, source=SOURCE), retry)
 
+    def test_a_rerun_that_never_started_does_not_discard_a_pass(self):
+        opts = dict(cwd=self.workdir(), source=SOURCE, reuse=True)
+        first = self.submit(**opts)
+        self.finish(first)
+        self.settle()
+        self.now += 40
+        with mock.patch.object(tools, "rewrite_argv_for", side_effect=ValueError("invalid")):
+            failed = self.submit(again=True, **opts)
+        self.assertIsNone(failed.ran_in)
+        self.assertFalse(self.daemon.source_checks)
+        self.daemon.paused = {"reason": "test"}
+        skipped = self.submit(again=True, **opts)
+        self.daemon.cancel(skipped, self.now + 1)
+        self.daemon.paused = None
+        self.now += 2
+        self.assertIs(self.submit(**opts), first)
+
     def test_requests_must_agree_on_copies_and_restart_permission(self):
         for options in ({"slots": 2}, {"restartable": True}):
             for left, right in ((options, {}), ({}, options)):
@@ -40,6 +57,25 @@ class Verdicts(DaemonCase):
                 self.assertNotEqual(first.id, other.id)
                 self.assertIs(self.submit(cwd=cwd, source=SOURCE, **left), first)
                 self.settle()
+
+    def test_explicit_reuse_can_follow_a_pool_that_changed_size(self):
+        for before, after in ((2, 3), (3, 2)):
+            opts = dict(cwd=self.workdir(), source=SOURCE, restartable=True, reuse=True)
+            first = self.submit(slots=before, **opts)
+            self.assertIs(self.submit(slots=after, **opts), first)
+            self.assertEqual(first.slots, before)  # an existing job keeps its original options
+            self.finish(first)
+            self.settle()
+            self.now += 40
+            self.assertIs(self.submit(slots=after, **opts), first)
+            self.assertIsNot(self.submit(slots=1, **opts), first)
+            self.settle()
+
+    def test_ordinary_requests_still_require_the_same_copy_count(self):
+        opts = dict(cwd=self.workdir(), source=SOURCE)
+        first = self.submit(slots=3, **opts)
+        self.assertIsNot(self.submit(slots=2, **opts), first)
+        self.settle()
 
     def test_an_interrupted_attempt_does_not_end_the_follow(self):
         d = self.daemon
@@ -100,14 +136,41 @@ class Outputs(DaemonCase):
             self.assertFalse(t.cold)
             self.assertEqual(t.workspace, "target:" + str(target.resolve()))
         self.assertEqual(self.states(first, second, third), ["running", "queued", "queued"])
-        override = self.submit(("cargo", "build", "--config", 'build.target-dir="private"'))
+        argv = ("cargo", "build", "--config", 'build.target-dir="private"')
+        self.assertEqual(self.submit(argv).workspace, first.workspace)
+        del self.daemon.cfg.env["CARGO_TARGET_DIR"]
+        override = self.submit(argv, env={"CARGO_BUILD_TARGET_DIR": str(target)})
+        self.assertEqual(override.workspace, "target:" + os.path.join(override.cwd, "private"))
         self.assertEqual(override.state, "running")
+
+    def test_explicit_config_file_uses_its_parent_directory_like_cargo(self):
+        cwd = self.workdir()
+        Path(cwd, "extra.toml").write_text('[build]\ntarget-dir="out"\n')
+        t = self.submit(("cargo", "build", "--config", "extra.toml"), cwd=cwd)
+        self.assertEqual(t.workspace, "target:" + os.path.realpath(os.path.join(cwd, "..", "out")))
+
+    def test_global_cargo_config_does_not_lock_unrelated_scripts(self):
+        home, cwd = self.workdir(), self.workdir()
+        Path(home, "config.toml").write_text('[build]\ntarget-dir="shared"\n')
+        env = {"CARGO_HOME": home}
+        first = commands.workspace_of(cwd, env, ["cargo", "build"])
+        self.assertTrue(first.startswith("target:"))
+        self.assertTrue(commands.workspace_of(cwd, env, ["make"]).startswith("tree:"))
+        Path(cwd, "Cargo.toml").touch()
+        self.assertEqual(commands.workspace_of(cwd, env, ["make"]), first)
 
     def test_non_cargo_commands_ignore_an_unrelated_inherited_lock(self):
         cwd = self.workdir()
         env = {"CARGO_TARGET_DIR": self.workdir()}
-        for argv in (["go", "test"], ["ruff", "check"], ["uv", "run", "pytest"], ["python3", "-m", "pytest"]):
-            self.assertTrue(commands.workspace_of(cwd, env, argv).startswith("tree:"), argv)
+        for argv in (["go", "test"], ["ruff", "check"], ["uv", "run", "pytest"], ["python3", "-m", "pytest"],
+                     ["python3", "-m", "unittest"], ["uv", "run", "ruff", "check"], ["clang-18", "a.c"],
+                     ["basedpyright"], ["buildah", "build"], ["docker", "build"], ["tsc", "--noEmit"]):
+            with self.subTest(argv=argv), mock.patch.dict(os.environ, {"HOME": self.tmp.name}):
+                self.assertTrue(commands.workspace_of(cwd, env, argv).startswith("tree:"))
+                self.assertNotIn(env["CARGO_TARGET_DIR"], commands.write_dirs_of(cwd, env, argv))
+                with mock.patch.object(commands, "existing_parent", wraps=commands.existing_parent) as parent:
+                    self.assertEqual(commands.disk_paths_of(cwd, env, argv), [cwd])
+                    parent.assert_called_once_with(cwd)
         self.assertTrue(commands.workspace_of(cwd, env, ["bash", "build.sh"]).startswith("target:"))
 
     def test_disk_floor_applies_to_explicit_output_and_selected_copy(self):
@@ -245,6 +308,9 @@ class Planning(DaemonCase):
         self.assertIs(d.workspace_holder(busy, "all", t.workspace, 1000, self.now + 31), t)
         d.room_made[t.id] = self.now
         self.assertIs(d.workspace_holder(busy, "all", t.workspace, 1000, self.now + 1), t)
+        d.cfg.ci_first = False
+        self.assertFalse(d.full_hold(t, self.now + 1))
+        self.assertTrue(d.priority_tier(t, self.now + 1)[1])
 
     def test_job_limit_reports_a_second_shortage_without_stopping_more_work(self):
         self.daemon.cfg.max_jobs = 1

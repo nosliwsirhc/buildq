@@ -419,11 +419,11 @@ class Simulation:
         if hasattr(mod, "workspace_of"):
             original_workspace = mod.workspace_of
 
-            def workspace_of(cwd, env, argv=None):
+            def workspace_of(cwd, env, *args, **kwargs):
                 # A recorded workspace is the lock, including for tools that ignore Cargo's env.
                 if os.path.abspath(cwd) in sim.workspaces:
                     return sim.workspaces[os.path.abspath(cwd)]
-                return original_workspace(cwd, env, argv)
+                return original_workspace(cwd, env, *args, **kwargs)
 
             set_attr("workspace_of", workspace_of)
         cold_fn = lambda argv, cwd, env: sim.cold_of.get(os.path.abspath(cwd), False)
