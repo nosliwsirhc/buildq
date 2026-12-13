@@ -519,12 +519,21 @@ class Enforcement(Harness):
         shims = os.path.join(self.tmp.name, "shims")
         os.makedirs(real)
         os.makedirs(shims)
-        for tool in ("make", "cargo", "dotnet", "cmake", "ctest", "zig", "gradle", "bun", "bunx"):
+        for tool in ("make", "cargo", "dotnet", "cmake", "ctest", "zig", "gradle", "bun", "bunx", "xcrun"):
             with open(os.path.join(real, tool), "w") as f:
                 f.write(f"#!/bin/sh\necho \"{tool} $* job=${{BUILDQ_JOB:-none}}\"\n")
             os.chmod(os.path.join(real, tool), 0o755)
             os.symlink(os.path.join(ROOT, "bin", "buildq-shim"), os.path.join(shims, tool))
         return dict(self.env, PATH=os.pathsep.join([shims, real, self.env["PATH"]]))
+
+    def test_apple_shim_queues_the_real_driver_once(self):
+        env = self.make_tools()
+        built = subprocess.run(["xcrun", "xcodebuild", "build"], env=env, cwd=self.work, capture_output=True,
+                               text=True, timeout=60)
+        self.assertRegex(built.stdout, r"^xcrun xcodebuild -jobs [1-9][0-9]* build job=[0-9a-f-]{36}$", built.stderr)
+        light = subprocess.run(["xcrun", "--find", "swift"], env=env, cwd=self.work, capture_output=True,
+                               text=True, timeout=30)
+        self.assertEqual(light.stdout, "xcrun --find swift job=none\n")
 
     def test_the_shim_queues_heavy_commands_only(self):
         env = self.make_tools()

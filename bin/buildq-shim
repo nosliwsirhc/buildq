@@ -3,7 +3,7 @@
 """buildq-shim: send heavy commands through buildq without anyone having to remember to.
 
 Install it as links named after the tools (cargo, pnpm, npm, npx, yarn, make, gmake, ninja, dotnet,
-cmake, ctest, zig, gradle, bun, bunx) in a directory that comes first on PATH (`./install.sh --shims`). Each
+cmake, ctest, zig, gradle, bun, bunx, xcodebuild, swift, swiftc, xcrun) in a directory that comes first on PATH (`./install.sh --shims`). Each
 link runs this program, which finds the real tool further down PATH and then:
 
   - runs a heavy invocation as `buildq run -- <the real tool> ARGS...`: it waits its turn, its
@@ -164,6 +164,16 @@ def never_builds(tool: str, args: list[str]) -> bool:
 
 
 def heavy(tool: str, args: list[str]) -> bool:
+    if tool in ("xcodebuild", "swift", "swiftc", "xcrun"):
+        # Use the same driver parser as the daemon. Other shims pay no package import cost.
+        prefix = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        for lib in ("lib/buildq/current", "src"):
+            root = os.path.join(prefix, lib)
+            if os.path.isfile(os.path.join(root, "buildq", "tools.py")):
+                sys.path.insert(0, os.path.realpath(root))
+                break
+        from buildq import tools
+        return tools.apple_action(tool, args) is not None
     if tool == "ctest":
         # Checked before INFO and watching(): `-V` is verbose (heavy), and `-R watch` is a test regex.
         if any(a in ("-N", "--show-only", "--list-presets", "--print-labels", "--help", "-h", "-H",

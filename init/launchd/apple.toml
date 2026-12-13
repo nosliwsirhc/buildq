@@ -1,0 +1,64 @@
+# A starting point for a shared 12-core, 32 GiB Apple Silicon Mac with a local CI runner.
+# Adjust the budgets to the host. Keep a floor for Xcode and Simulator services outside
+# the process tree. Never stop a release to make room for a different job.
+runner = "direct"
+max_jobs = 3
+mem_floor = "4G"
+disk_floor = "20%"
+ci_first = true
+default_lane = "default"
+
+[[lane_rules]]
+match = '^xcodebuild archive\b'
+lane = "archive"
+
+[[lane_rules]]
+match = '^xcodebuild (test|test-without-building)( |$)'
+lane = "tests"
+
+[[lane_rules]]
+match = '^(swift|swiftc|xcodebuild) '
+lane = "apple"
+
+[lanes.default]
+cores = 4
+max_cores = 8
+mem = "5G"
+
+[lanes.apple]
+workspace_group = "default"
+min_cores = 2
+cores = 6
+max_cores = 10
+mem = "6G"
+min_mem = "3G"
+test_threads = true
+
+[lanes.archive]
+workspace_group = "default"
+min_cores = 3
+cores = 8
+max_cores = 10
+mem = "9G"
+min_mem = "5G"
+release_after_peak = false
+
+[lanes.tests]
+workspace_group = "default"
+cores = 3
+max_cores = 4
+mem = "6G"
+min_mem = "4G"
+test_threads = true
+release_after_peak = false
+
+# Explicit opt-in for test-only readers of immutable test products. Each must have
+# its own destination and result directory. Never use for writers.
+[lanes.simulator]
+exclusive = false
+cores = 3
+max_cores = 3
+mem = "5G"
+min_mem = "3G"
+test_threads = true
+release_after_peak = false

@@ -190,3 +190,40 @@ the news without polling:
 | `BUILDQ_JOB`, `BUILDQ_TICKET` | set inside every build to its ticket. A `buildq run` inside a build runs its command directly, because the build already holds a turn. buildq checks that the build really is running. |
 | `BUILDQ_CORES` | set inside every build: the cores it was given |
 | `BUILDQ_SLOT` | set inside a build submitted with `--slots N` (N above 1): which copy of its workspace it was given, 1 to N. Copy 1 is the workspace itself, copy k the same path with `-k` added (a `CARGO_TARGET_DIR` of `~/.cache/x` gives `~/.cache/x-2` for copy 2). The build must write to that copy; buildq doesn't change the build's own settings. |
+
+## Apple builds on a Mac
+
+Install with Python 3.11 or later and `./install.sh --shims`. For login startup, follow
+[the LaunchAgent instructions](../init/launchd/io.buildq.daemon.plist). The
+[Apple Silicon example](../init/launchd/apple.toml) uses the existing lane rules on a
+12-core Mac with 32 GiB. Adjust it to your machine before installing it as
+`~/.config/buildq/config.toml`. Check with `buildqd --check-config`.
+
+Put `~/.local/share/buildq/shims` first on the agent's PATH. The wrappers recognize
+`xcodebuild`, Swift package builds and tests, and `swiftc` file compiles, including
+through `xcrun`. Queries, interactive commands, simulator management and exports run
+directly. GitHub Actions bypasses the wrappers. Use explicit commands there, for
+absolute tool paths, or when the shell does not load your PATH. For example:
+
+```sh
+"$HOME/.local/bin/buildq" run -- xcodebuild -scheme Example -destination 'platform=macOS' build
+"$HOME/.local/bin/buildq" run -- swift test --parallel
+```
+
+On a remote Mac, put `buildq run` **inside** the SSH command so that the Mac schedules
+the work. A client that sets `T3CODE_THREAD_ID` on that host can associate the ticket
+with its thread. An ordinary SSH connection does not forward the variable by default.
+
+The queue sets `-jobs` for Xcode and `-j` for Swift when it starts a build. With
+`test_threads = true`, the grant also limits parallel test workers. Explicit counts win.
+Xcode schedules individual build tasks and manages its own services. A build started
+by clicking Run in Xcode contributes to machine load but has no ticket. The direct
+runner can measure the build tree, while Simulator and Xcode services outside that
+tree may only show up in overall usage.
+
+Keep `-derivedDataPath` or Swift's `--scratch-path` stable per checkout. Exclusive lanes
+in the same workspace group take turns writing a shared output directory. For tests
+that read the same immutable test products on separate devices, the sample's explicit
+`--lane simulator` permits concurrent readers with distinct result paths. Apple
+commands never automatically reuse a previous success or restart after interruption.
+Keep publishing and uploading in the release workflow.

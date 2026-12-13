@@ -1687,6 +1687,63 @@ class PackagePlumbing(unittest.TestCase):
             self.assertIn('"default_lane"', res.stdout)
 
 
+class AppleBuilds(DaemonCase):
+    def test_grants_and_history_follow_the_driver_through_xcrun(self):
+        args = ["xcrun", "--sdk", "iphonesimulator", "xcodebuild", "-scheme", "test",
+                "-configuration", "Debug", "build-for-testing"]
+        t = self.submit(args)
+        self.assertEqual(t.exec_argv, args[:4] + ["-jobs", str(t.granted)] + args[4:])
+        self.assertEqual(commands.command_words(args),
+                         ["xcodebuild", "build-for-testing", "test", "Debug", "iphonesimulator"])
+        self.assertFalse(t.elastic)
+        self.assertIsNone(t.jobserver)
+        self.assertEqual(commands.command_words(["xcodebuild", "-scheme", "test", "-destination",
+                                                "platform=iOS Simulator,id=private"]),
+                         ["xcodebuild", "build", "test", "iOS-Simulator"])
+
+    def test_shared_outputs_serialize_across_checkouts(self):
+        left, right = self.workdir(), self.workdir()
+        first = self.submit(["xcodebuild", "-derivedDataPath", "../DD"], cwd=left)
+        second = self.submit(["xcrun", "xcodebuild", "-derivedDataPath", "../DD", "test"], cwd=right)
+        self.assertEqual(first.workspace, second.workspace)
+        self.assertEqual(second.state, "queued")
+        self.assertNotEqual(first.workspace, commands.workspace_of(left, {}, ["xcodebuild", "-derivedDataPath", "DD"]))
+        open(os.path.join(left, "Package.swift"), "w").close()
+        scratch = commands.workspace_of(left, {"CARGO_TARGET_DIR": "foreign"}, ["swift", "test"])
+        self.assertEqual(scratch, commands.workspace_of(right, {}, ["swift", "build", "--package-path", left]))
+        self.assertEqual(scratch, commands.workspace_of(right, {}, ["swift", "build",
+                         "--scratch-path=" + os.path.join(left, ".build")]))
+
+    def test_worker_limits_respect_explicit_choices(self):
+        for argv, expected in (
+            (["swift", "build"], ["swift", "build", "-j", "3"]),
+            (["swift", "test", "--parallel"], ["swift", "test", "-j", "3", "--num-workers", "3", "--parallel"]),
+            (["swift", "test", "-j2", "--parallel", "--num-workers=2"], None),
+            (["swiftc", "a.swift"], ["swiftc", "-j", "3", "a.swift"]),
+            (["xcodebuild", "-jobs", "1", "archive"], None),
+            (["xcodebuild", "test-without-building"],
+             ["xcodebuild", "-maximum-parallel-testing-workers", "3", "test-without-building"]),
+            (["xcodebuild", "test-without-building", "-parallel-testing-worker-count", "2"], None),
+            (["xcodebuild", "test-without-building", "-parallel-testing-enabled", "NO"], None),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(tools.rewrite_argv_for(argv[0], argv, 0, 3, None, True), expected)
+                self.assertFalse(commands.restart_safe(argv))
+                self.assertFalse(commands.reusable_check(argv))
+
+    def test_probes_interactive_tools_and_exports_remain_direct(self):
+        shim = client.shim_classifier()
+        for args in (["swift", "run"], ["swift", "build", "--show-bin-path"], ["swiftc", "-"],
+                     ["xcrun", "--find", "swift"], ["xcrun", "simctl", "list"], ["xcrun", "notarytool", "submit"],
+                     ["xcodebuild", "-showBuildSettings"], ["xcodebuild", "-exportArchive"], ["xcodebuild", "-version"]):
+            self.assertFalse(shim.heavy(args[0], args[1:]), args)
+            self.assertIsNone(tools.rewrite_argv_for(args[0], args, 0, 3, None, False))
+        for action in ("clean", "archive", "build", "test", "test-without-building"):
+            self.assertTrue(shim.heavy("xcodebuild", [action]))
+        self.assertNotIn("sensitive", commands.redacted_label(["xcodebuild", "archive",
+                         "-authenticationKeyPath", "sensitive", "-authenticationKeyIssuerID", "sensitive"]))
+
+
 class ToolsRegistry(unittest.TestCase):
     """Single source of truth in buildq.tools stays consistent with commands, scheduler, and sim."""
 

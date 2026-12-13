@@ -1587,11 +1587,142 @@ def _go_write_dirs(_tool: str, _args: list[str], cwd: str, env: dict) -> list[st
     return dirs
 
 
+# Xcode's build service owns its subprocesses. Limit the outer driver once, at launch.
+APPLE_TOOLS = ("xcodebuild", "swift", "swiftc", "xcrun")
+XCODE_ACTIONS = {"build", "build-for-testing", "test", "test-without-building", "archive",
+                 "analyze", "docbuild", "install", "installhdrs", "installsrc", "clean"}
+XCODE_INFO = {"-help", "-usage", "-version", "-license", "-checkFirstLaunchStatus", "-runFirstLaunch",
+              "-list", "-showsdks", "-showdestinations", "-showTestPlans", "-showBuildSettings",
+              "-showBuildSettingsForIndex", "-showComponent", "-exportArchive", "-exportNotarizedApp",
+              "-exportLocalizations", "-importLocalizations", "-resolvePackageDependencies",
+              "-downloadPlatform", "-downloadAllPlatforms", "-downloadComponent", "-importPlatform",
+              "-importComponent", "-deleteComponent", "-enumerate-tests", "-dry-run", "-n"}
+XCODE_VALUES = {"-workspace", "-project", "-scheme", "-target", "-configuration", "-sdk", "-arch",
+                "-destination", "-derivedDataPath", "-resultBundlePath", "-archivePath", "-testPlan",
+                "-testProductsPath", "-xctestrun", "-toolchain", "-xcconfig", "-jobs", "-exportPath",
+                "-clonedSourcePackagesDirPath", "-packageCachePath", "-authenticationKeyPath",
+                "-authenticationKeyID", "-authenticationKeyIssuerID"}
+
+
+def apple_driver(tool: str, args: list[str]) -> tuple[str, int]:
+    """The driver and index of its arguments. Keep xcrun intact, including its SDK selection."""
+    if tool != "xcrun":
+        return tool, 0
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("--sdk", "-sdk", "--toolchain", "-toolchain"):
+            i += 2
+        elif arg in ("--run", "-run", "-r", "--verbose", "-v", "--log", "-l", "--no-cache", "-n"):
+            i += 1
+        elif arg in ("xcodebuild", "swift", "swiftc"):
+            return arg, i + 1
+        else:
+            break  # --find, --show-sdk-path, simctl, notarytool, or an unknown option
+    return "", 0
+
+
+def apple_action(tool: str, args: list[str]) -> str | None:
+    """Only queue build commands. Probes and stdin consumers need their original process."""
+    driver, offset = apple_driver(tool, args)
+    rest = args[offset:]
+    if not driver or {"-h", "--help", "-help", "--version"} & set(rest):
+        return None
+    if driver == "swift":
+        return rest[0] if rest[:1] in (["build"], ["test"]) and "--show-bin-path" not in rest else None
+    if driver == "swiftc":
+        if "-" in rest or {"-version", "-frontend", "-print-target-info", "-print-resource-dir",
+                           "-print-supported-features", "-driver-print-jobs"} & set(rest):
+            return None
+        return "compile" if any(a.endswith(".swift") or a == "-filelist" for a in rest) else None
+    if XCODE_INFO.intersection(rest):
+        return None
+    # Skip option values (a scheme called "test" is not a test action). The default is build.
+    actions = [a for a in positionals(rest, XCODE_VALUES) if a in XCODE_ACTIONS]
+    return next((a for a in reversed(actions) if a != "clean"), "clean" if actions else "build")
+
+
+def _apple_words(tool: str, args: list[str], _labels: Collection[str]) -> list[str]:
+    driver, offset = apple_driver(tool, args)
+    action = apple_action(tool, args)
+    if not action:
+        return [tool]
+    words = [driver, action]
+    rest = args[offset:]
+    if driver == "swiftc":
+        return words
+    for opt in ("-scheme", "-configuration") if driver == "xcodebuild" else ("--configuration", "-c"):
+        values = option_values(rest, {opt})
+        if values:
+            words.append(values[-1])
+    return words
+
+
+def _apple_rewrite(tool: str, args: list[str], granted: int, _jobserver: str | None,
+                   test_threads: bool, _env: dict | None) -> list[str] | None:
+    driver, offset = apple_driver(tool, args)
+    action = apple_action(tool, args)
+    if not action or action == "clean":
+        return None
+    rest = args[offset:]
+    extra = []
+    if driver == "xcodebuild":
+        if action != "test-without-building" and "-jobs" not in rest:
+            extra += ["-jobs", str(granted)]
+        if (test_threads and action in ("test", "test-without-building")
+                and not {"-parallel-testing-worker-count", "-maximum-parallel-testing-workers"}.intersection(rest)
+                and "NO" not in option_values(rest, {"-parallel-testing-enabled"})):
+            extra += ["-maximum-parallel-testing-workers", str(granted)]
+    else:
+        if driver == "swift":
+            offset += 1  # after build/test, before a -- delimiter or compiler passthrough options
+        if not asks_for_jobs(rest) and "--skip-build" not in rest:
+            extra += ["-j", str(granted)]
+        if (test_threads and driver == "swift" and action == "test" and "--parallel" in rest
+                and not option_values(rest, {"--num-workers"})):
+            extra += ["--num-workers", str(granted)]
+    return args[:offset] + extra + args[offset:] if extra else None
+
+
+def apple_output(tool: str, args: list[str], cwd: str) -> str | None:
+    """The build database is the contested resource, even across worktrees."""
+    driver, offset = apple_driver(tool, args)
+    rest = args[offset:]
+    if driver == "xcodebuild":
+        paths = option_values(rest, {"-derivedDataPath"})
+        if paths:
+            return os.path.realpath(os.path.join(cwd, paths[-1]))
+    if driver == "swift" and apple_action(tool, args):
+        package = option_values(rest, {"--package-path"})
+        scratch = option_values(rest, {"--scratch-path", "--build-path"})
+        root = os.path.realpath(os.path.join(cwd, package[-1])) if package else cwd
+        if not package and not scratch:
+            while not os.path.isfile(os.path.join(root, "Package.swift")):
+                parent = os.path.dirname(root)
+                if parent == root:
+                    return None
+                root = parent
+        return os.path.realpath(os.path.join(root, scratch[-1] if scratch else ".build"))
+    return None
+
+
+def _apple_write_dirs(tool: str, args: list[str], cwd: str, _env: dict) -> list[str]:
+    path = apple_output(tool, args, cwd)
+    return [path] if path else []
+
+
 # ---- Built-in registrations -----------------------------------------------------------------
 
 JS_TOOLS = frozenset({"npm", "pnpm", "yarn", "npx", "pnpx", "bunx"})
 
 SPECS: tuple[ToolSpec, ...] = (
+    ToolSpec(
+        names=APPLE_TOOLS,
+        honors_grant_args=lambda tool, args: _apple_rewrite(tool, args, 1, None, False, None) is not None,
+        command_words=_apple_words,
+        rewrite_argv=_apple_rewrite,
+        write_dirs=_apple_write_dirs,
+    ),
     ToolSpec(
         names=("cargo",),
         honors_grant=True,
