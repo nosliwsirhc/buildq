@@ -387,6 +387,7 @@ class Simulation:
         self.records: dict[str, dict] = {}  # ticket id -> what happened to it
         self.repo_of: dict[str, str] = {}
         self.cold_of: dict[str, bool] = {}
+        self.workspaces: dict[str, str] = {}
         self.events = {"machine_oom": 0, "own_cap_oom": 0, "stopped_seconds": 0.0, "cancelled_seconds": 0.0,
                        "idle_core_seconds": 0.0, "ci_timed_out": 0, "min_available": None, "below_floor_s": 0}
         self.log_lines: list[str] = []
@@ -415,6 +416,16 @@ class Simulation:
         set_attr("cgroup_frozen", lambda path: self.frozen(path))
         set_attr("parent_freeze_set", lambda path: False)
         set_attr("repo_name", lambda cwd: sim.repo_of.get(os.path.abspath(cwd), os.path.basename(cwd)))
+        if hasattr(mod, "workspace_of"):
+            original_workspace = mod.workspace_of
+
+            def workspace_of(cwd, env, *args, **kwargs):
+                # A recorded workspace is the lock, including for tools that ignore Cargo's env.
+                if os.path.abspath(cwd) in sim.workspaces:
+                    return sim.workspaces[os.path.abspath(cwd)]
+                return original_workspace(cwd, env, *args, **kwargs)
+
+            set_attr("workspace_of", workspace_of)
         cold_fn = lambda argv, cwd, env: sim.cold_of.get(os.path.abspath(cwd), False)
         if hasattr(mod, "cargo_cold"):
             set_attr("cargo_cold", cold_fn)
@@ -470,6 +481,10 @@ class Simulation:
         msg = {"argv": list(spec["argv"]), "cwd": self.workdir(spec, n), "lane": lane,
                "env": self.env_of(spec), "caller": spec.get("caller", f"agent-{n}"),
                "name": spec.get("name", " ".join(spec["argv"])[:60])}
+        if spec.get("workspace"):
+            self.workspaces[os.path.abspath(msg["cwd"])] = "target:" + msg["env"]["CARGO_TARGET_DIR"]
+        if "slots" in spec:
+            msg["slots"] = spec["slots"]  # explicit alternatives, never infer them from a numbered path
         if spec.get("restartable"):
             msg["restartable"] = True
         record = {"name": msg["name"], "lane": None, "ci": bool(spec.get("ci")), "submitted": self.clock.now - EPOCH,

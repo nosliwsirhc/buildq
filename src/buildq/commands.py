@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from pathlib import PurePath
 import re
 import shlex
 
@@ -488,7 +489,7 @@ def restart_safe(argv: list[str], scripts: "frozenset[str] | tuple" = ()) -> boo
 CHANGES_FOLDER = re.compile(r"-[A-Za-z0-9]*C.*|--c(h(d(i(r)?)?)?)?(=.*)?|--di(r(e(c(t(o(r(y)?)?)?)?)?)?)?(=.*)?"
                             r"|--(root|rootdir|prefix|cwd|project-dir|test-dir)(=.*)?|-working-directory(=.*)?")
 OUTPUT_OPTIONS = ("--target-dir", "--cache-location")  # where a tool writes, not what it reads: not checked
-OUTPUT_VARIABLES = ("CARGO_TARGET_DIR=",)
+OUTPUT_VARIABLES = ("CARGO_TARGET_DIR=", "CARGO_BUILD_TARGET_DIR=")
 # Variables that name tools, not source (where to find them, a compiler cache in front of rustc): a
 # check reads the tree it was run in whichever cargo or sccache runs it (#48). Only system and
 # installed-tool folders: a PATH into a sibling checkout may run a tool being built there. Any other wrapper
@@ -709,34 +710,45 @@ def moving_words(argv: list[str]) -> list[str]:
     return argv[1:]
 
 
-def _uses_pytest(tool: str, args: list[str]) -> bool:
-    if tool in ("pytest", "py.test"):
+def _uses_tool(tool: str, args: list[str], names: frozenset[str]) -> bool:
+    """Recognize a tool directly or through a supported Python or uv invocation."""
+    if tool in names:
         return True
     if tool in ("python", "python3") or re.fullmatch(r"python3\.\d+", tool):
         call = tools._python_module_call(args)
-        return bool(call and call[0] == "pytest")
+        return bool(call and call[0] in names)
     if tool == "uv":
         parsed = tools._uv_parse_strict(args)
         if parsed and parsed[0] == "run":
             _, inner, is_module, _ = parsed
             if is_module:
-                return inner[0] == "pytest"
-            return _uses_pytest(os.path.basename(inner[0]), inner[1:])
+                return inner[0] in names
+            inner_tool = os.path.basename(inner[0])
+            return inner_tool != "uv" and _uses_tool(inner_tool, inner[1:], names)
     return False
+
+
+UV_REDIRECTS = ("UV_WORKING_DIR", "UV_PROJECT", "UV_ENV_FILE")
+
+
+def _uv_run_command(args: list[str], env: dict | None = None) -> list[str] | None:
+    """Only unwrap an unambiguous executable, never a Python module or nested uv."""
+    if env and any(env.get(k) for k in UV_REDIRECTS):
+        return None  # a different directory or env file can change Cargo's output
+    parsed = tools._uv_parse_strict(args)
+    if parsed:
+        sub, inner, is_module, _ = parsed
+        if sub == "run" and not is_module and os.path.basename(inner[0]) != "uv":
+            return inner
+    return None
 
 
 def _uses_direct_cc(tool: str, args: list[str]) -> bool:
     spec = tools.lookup(tool)
     if (spec and "gcc" in spec.names) or (tool == "zig" and args[:1] in (["cc"], ["c++"])):
         return True
-    if tool == "uv":
-        parsed = tools._uv_parse_strict(args)
-        if parsed and parsed[0] == "run":
-            _, inner, is_module, _ = parsed
-            if not is_module:
-                inner_tool = os.path.basename(inner[0])
-                if inner_tool != "uv":
-                    return _uses_direct_cc(inner_tool, inner[1:])
+    if tool == "uv" and (inner := _uv_run_command(args)):
+        return _uses_direct_cc(os.path.basename(inner[0]), inner[1:])
     return False
 
 
@@ -779,7 +791,7 @@ def paths_inside(argv: list[str], cwd: str, top: str, env: dict | None = None) -
     if "uv" in basenames:
         if any(a == "--project" or a.startswith("--project=") for a in words):
             return False  # uv's --project moves project discovery to another folder
-        if any(effective_env.get(k) for k in ("UV_WORKING_DIR", "UV_PROJECT", "UV_ENV_FILE")):
+        if any(effective_env.get(k) for k in UV_REDIRECTS):
             return False  # env redirects uv to another directory or external .env file
     sure_tool, sure_args = sure_tool_and_args(argv)
     if tool == "go" or sure_tool == "go":
@@ -791,7 +803,7 @@ def paths_inside(argv: list[str], cwd: str, top: str, env: dict | None = None) -
             if path != root and not path.startswith(root + os.sep):
                 return False
     if effective_env.get("PYTEST_ADDOPTS") and (
-        _uses_pytest(tool, stripped[1:]) or _uses_pytest(sure_tool, sure_args)
+        _uses_tool(tool, stripped[1:], PYTEST_TOOLS) or _uses_tool(sure_tool, sure_args, PYTEST_TOOLS)
     ):
         try:
             extra = shlex.split(str(effective_env["PYTEST_ADDOPTS"]))
@@ -901,10 +913,11 @@ def sane_caller(raw) -> str | None:
 
 # Executables known never to lock or write a Rust Cargo target directory: an inherited
 # CARGO_TARGET_DIR in the caller's shell must not force them onto Cargo's workspace lock.
-NON_CARGO_TOOLS = frozenset({
+PYTEST_TOOLS = frozenset({"pytest", "py.test"})
+NON_CARGO_TOOLS = PYTEST_TOOLS | frozenset({
     "docker", "podman", "tsc", "vue-tsc", "eslint", "vite", "vitest", "jest", "playwright",
     "storybook", "dotnet", "gradle", "gradlew", "zig", "cmake", "ctest",
-    "gcc", "g++", "clang", "clang++", "cc", "c++", "pytest", "mypy", "pyright", "semgrep",
+    "unittest", "mypy", "pyright", "basedpyright", "semgrep", "go", "ruff", "buildah",
 })
 SECRET_ENV_NAME = re.compile(r"(?:key|token|secret|passw|pass|auth|cred)", re.I)
 
@@ -960,6 +973,30 @@ def status_context(argv: list[str], cwd: str, repo: str | None = None, name: str
     return f"{base[:100 - len(suffix)]}{suffix}"
 
 
+def _cargo_output(tool: str, args: list[str], cwd: str, env: dict) -> str | None:
+    """Resolve output for Cargo and scripts that may invoke it in a Rust checkout."""
+    if tool == "uv" and (inner := _uv_run_command(args, env)):
+        tool, args = os.path.basename(inner[0]), inner[1:]
+    if tool in ("npx", "pnpx", "bunx", "pnpm"):
+        tool, args = sure_tool_and_args([tool, *args])
+    if tool == "cargo":
+        return tools._cargo_target_dir(args, cwd, env)
+    if tool in tools.APPLE_TOOLS or _uses_tool(tool, args, NON_CARGO_TOOLS) or _uses_direct_cc(tool, args):
+        return None
+    target = env.get("CARGO_TARGET_DIR") or env.get("CARGO_BUILD_TARGET_DIR")
+    if target:
+        return os.path.join(cwd, target)
+    # Don't assign every script on the machine to a user's global Cargo target.
+    # A script in a Rust checkout may still invoke Cargo in that checkout.
+    # A stray manifest at home or / doesn't make every script a Cargo build.
+    directory = PurePath(os.path.abspath(cwd))
+    home = PurePath(env.get("HOME") or os.path.expanduser("~"))
+    depth = len(directory.relative_to(home).parts) if directory.is_relative_to(home) else len(directory.parents)
+    if tools._find_marker_root(cwd, ("Cargo.toml", "Cargo.lock"), limit=depth):
+        return tools._cargo_target_dir([], cwd, env)
+    return None
+
+
 def workspace_of(cwd: str, env: dict, argv: list[str] | None = None) -> str:
     """What a build writes to, so two builds that would fight over it run one at a time: its
     Cargo target directory (for Cargo and scripts that may invoke Cargo, never for explicitly
@@ -973,14 +1010,9 @@ def workspace_of(cwd: str, env: dict, argv: list[str] | None = None) -> str:
         output = tools.apple_output(tool, args, eff_cwd)
         if output:
             return "apple:" + output
-    elif tool == "cargo":
-        target = tools._cargo_target_dir(args, eff_cwd, eff_env, require_explicit=True)
-        if target:
-            return "target:" + os.path.realpath(target)
-    elif tool not in NON_CARGO_TOOLS:
-        target = eff_env.get("CARGO_TARGET_DIR")
-        if target:
-            return "target:" + os.path.realpath(os.path.join(eff_cwd, target))
+    target = _cargo_output(tool, args, eff_cwd, eff_env)
+    if target:
+        return "target:" + os.path.realpath(target)
     top = git_toplevel(eff_cwd)
     if top in (None, "/", os.path.expanduser("~")):  # a dotfiles repo isn't a workspace
         top = eff_cwd
@@ -1005,17 +1037,19 @@ def within_home(path: str) -> str | None:
     return real if real.startswith(home + os.sep) else None
 
 
-def write_dirs_of(cwd: str, env: dict, argv: list[str]) -> list[str]:
+def write_dirs_of(cwd: str, env: dict, argv: list[str], *, target: str | None = None) -> list[str]:
     """Where a build fills the disk, for `buildq top`: its CARGO_TARGET_DIR, tool-specific build
     output folders (e.g. target/ beside Cargo.lock), and its TMPDIR, in the environment it runs with.
     Only folders inside the user's home count, and none inside another."""
     stripped, eff_cwd, eff_env = effective_context(argv, cwd, env)
     found = []
-    target = eff_env.get("CARGO_TARGET_DIR")
+    tool = os.path.basename(stripped[0]) if stripped else ""
+    if target is None:
+        target = _cargo_output(tool, stripped[1:], eff_cwd, eff_env)
     if target:
-        found.append(os.path.join(eff_cwd, target))
-    if stripped:
-        found.extend(tools.write_dirs_for(os.path.basename(stripped[0]), stripped[1:], eff_cwd, eff_env))
+        found.append(target)
+    if stripped and tool != "cargo":
+        found.extend(tools.write_dirs_for(tool, stripped[1:], eff_cwd, eff_env))
     if eff_env.get("TMPDIR"):
         found.append(os.path.join(eff_cwd, eff_env["TMPDIR"]))
     kept: list[str] = []
@@ -1025,23 +1059,31 @@ def write_dirs_of(cwd: str, env: dict, argv: list[str]) -> list[str]:
     return kept
 
 
-def disk_paths_of(cwd: str, env: dict, argv: list[str] | None = None) -> list[str]:
+def existing_parent(path: str) -> str:
+    while not os.path.exists(path) and os.path.dirname(path) != path:
+        path = os.path.dirname(path)
+    return path
+
+
+def disk_paths_of(cwd: str, env: dict, argv: list[str] | None = None, *,
+                  target: str | None = None) -> list[str]:
     """Where a build writes: its directory, its CARGO_TARGET_DIR and its TMPDIR, as far as they
     exist (or their nearest existing parent), each filesystem once."""
     if argv:
         stripped, eff_cwd, eff_env = effective_context(argv, cwd, env)
     else:
         stripped, eff_cwd, eff_env = [], cwd, env
-    output = None
-    if stripped and os.path.basename(stripped[0]) in tools.APPLE_TOOLS:
-        output = tools.apple_output(os.path.basename(stripped[0]), stripped[1:], eff_cwd)
+    output = target
+    tool = os.path.basename(stripped[0]) if stripped else ""
+    if tool in tools.APPLE_TOOLS:
+        output = tools.apple_output(tool, stripped[1:], eff_cwd)
+    elif target is None:
+        output = _cargo_output(tool, stripped[1:], eff_cwd, eff_env)
     paths, devices = [], set()
-    for raw in (eff_cwd, eff_env.get("CARGO_TARGET_DIR"), eff_env.get("TMPDIR"), output):
+    for raw in (eff_cwd, output, eff_env.get("TMPDIR")):
         if not raw:
             continue
-        path = os.path.abspath(os.path.join(eff_cwd, raw))
-        while not os.path.exists(path) and os.path.dirname(path) != path:
-            path = os.path.dirname(path)
+        path = existing_parent(os.path.abspath(os.path.join(eff_cwd, raw)))
         try:
             dev = os.stat(path).st_dev
         except OSError:
@@ -1057,6 +1099,8 @@ def is_cold(argv: list[str], cwd: str, env: dict) -> bool:
     stripped, eff_cwd, eff_env = effective_context(argv, cwd, env)
     if not stripped:
         return False
+    if os.path.basename(stripped[0]) == "uv" and (inner := _uv_run_command(stripped[1:], eff_env)):
+        stripped = inner
     return tools.is_cold_for(os.path.basename(stripped[0]), stripped[1:], eff_cwd, eff_env)
 
 

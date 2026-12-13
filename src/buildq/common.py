@@ -29,6 +29,11 @@ _DAEMON_ENTRYPOINT: str | None = None
 _CLIENT_ENTRYPOINT: str | None = None
 
 
+def slowed_by_high(high: int, wait: float, wall: float) -> bool:
+    """Crossing MemoryHigh alone is common. Only count sustained stalls."""
+    return bool(high) and (wait >= 30.0 or (wall > 0 and wait >= 5.0 and wait / wall >= 0.05))
+
+
 def set_daemon_entrypoint(path: str) -> None:
     """Record the executable script path when invoked via `bin/buildqd` or an installed copy."""
     global _DAEMON_ENTRYPOINT

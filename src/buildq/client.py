@@ -364,26 +364,36 @@ def local_ticket_dir(ref: str) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def files_final(directory: str | None) -> dict | None:
+def files_final(directory: str | None, *, connected: bool = False) -> dict | None:
     """The ticket's final state from its files, for when the daemon can't be asked."""
     if not directory:
         return None
-    try:
-        with open(os.path.join(directory, "ticket.json")) as f:
-            record = json.load(f)
-    except (OSError, ValueError):
-        record = {}
-    try:
-        with open(os.path.join(directory, "result.json")) as f:
-            result = json.load(f)
-    except (OSError, ValueError):
+    path = os.path.join(directory, "ticket.json")
+    record = common.read_json(path) or {}
+    result = common.read_json(os.path.join(directory, "result.json"))
+    if not isinstance(record, dict):
+        return None
+    if not isinstance(result, dict):
         result = None
+    if not connected and result is not None and record.get("state") not in FINISHED:
+        # A stop or a complete retry may have raced the two reads. Never pair
+        # the previous attempt's result with the next one's ticket.
+        current = common.read_json(path) or {}
+        if not isinstance(current, dict) or current.get("requeues") != record.get("requeues"):
+            return None
+        record = current
     state = record.get("state")
     if state in FINISHED:
         exit_code = record.get("exit")
-    elif result is not None:
-        exit_code = result.get("exit")
-        state = "succeeded" if exit_code == 0 else "failed"
+    elif connected or record.get("requeue_pending") or state == "queued":
+        # The supervisor reports one attempt. Only the daemon knows whether
+        # another attempt is coming, or cleanup is still holding the workspace.
+        return None
+    elif result and isinstance(result.get("exit"), int):
+        exit_code = result["exit"]
+        if record.get("cancel_requested") and not exit_code:
+            exit_code = 125
+        state = "cancelled" if record.get("cancel_requested") else "succeeded" if exit_code == 0 else "failed"
     else:
         return None
     tid = record.get("id") or os.path.basename(directory)
@@ -419,6 +429,7 @@ class Follower:
         self.signals: list[int] = []
         self.last_category = None
         self.hinted = False  # said once that a long wait is better dropped off
+        self.stall_attempt = None
         self.owner = None  # the submission that made the build, when this client made it
         self.last_note = 0.0
         self.daemon_lost_at = None
@@ -461,6 +472,15 @@ class Follower:
                 pass
             self.signals.append(signal.SIGPIPE)
 
+    def warn_stall(self) -> None:
+        attempt = self.row.get("requeues", 0)
+        if (not self.quiet and self.row["state"] == "running" and self.row.get("memory_stall")
+                and attempt != self.stall_attempt):
+            self.stall_attempt = attempt
+            wait = common.sane_count(self.row.get("mem_wait_some")) or 0
+            note(f"workers have waited on memory for {wait:.0f}s after crossing "
+                 "the soft limit. The build continues. If this recurs, split the work into smaller jobs.")
+
     def handle(self, message: dict) -> None:
         kind = message.get("type")
         if kind == "wait" and not self.quiet:
@@ -479,6 +499,7 @@ class Follower:
             previous, was_frozen = self.row["state"], self.row.get("frozen")
             for_ci = (message.get("ci_stops") or 0) > (self.row.get("ci_stops") or 0)
             self.row = message
+            self.warn_stall()
             if not self.quiet and message.get("frozen") != was_frozen and message["state"] == "running":
                 note("paused: the machine is short of memory; it goes on where it was once there is room."
                      if message.get("frozen") else "going on: there is memory again.")
@@ -509,6 +530,7 @@ class Follower:
         deadline = time.monotonic() + timeout if timeout is not None else None
         cancel_sent = None
         directory = self.row.get("dir")
+        self.warn_stall()
         while self.row["state"] not in FINISHED:
             if self.signals:
                 if not self.cancel_on_signal:
@@ -542,7 +564,7 @@ class Follower:
                 elif time.monotonic() - self.daemon_lost_at >= 5:
                     self.daemon_lost_at = time.monotonic()
                     self.reconnect()
-                final = files_final(directory)
+                final = files_final(directory, connected=self.channel is not None)
                 if final is not None:
                     self.row = {**self.row, **final}
                     break
@@ -556,7 +578,7 @@ class Follower:
                 # A final message can be lost (a full disk on the daemon's side, say); the ticket's
                 # own files say when it is over.
                 self.last_file_check = time.monotonic()
-                final = files_final(directory)
+                final = files_final(directory, connected=self.channel is not None)
                 if final is not None:
                     self.row = {**self.row, **final}
                     break
@@ -1442,11 +1464,8 @@ def cmd_report(args) -> int:
         return out
 
     def slowed_by_high(r: dict) -> bool:
-        if not r.get("mem_high_all", r.get("mem_high")):
-            return False
-        wait = float(r.get("mem_wait_some") or 0)
-        wall = float(r.get("wall") or 0)
-        return wait >= 30.0 or (wall > 0 and wait >= 5.0 and wait / wall >= 0.05)
+        return common.slowed_by_high(r.get("mem_high_all", r.get("mem_high")), float(r.get("mem_wait_some") or 0),
+                                     float(r.get("wall") or 0))
 
     rows = []
     for name, runs in groups.items():

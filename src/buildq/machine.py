@@ -725,6 +725,7 @@ def proc_trees_snapshot(jobs: dict[str, tuple[int | None, int | None]]) -> dict[
             "descendant_idents": descendant_idents,
             "own_stopped": own_stopped,
             "all_stopped": all_stopped,
+            "any_descendant_stopped": any(fresh_states.get(p) in ("T", "t") for p in descendants),
         }
     return out
 

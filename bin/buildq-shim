@@ -95,7 +95,11 @@ def positionals(args, value_options=()):
 
 
 def watching(args: list[str]) -> bool:
-    return any(a in ("--watch", "--watchAll", "watch") or a.startswith("--watch=") for a in args)
+    for arg in args:
+        flag, _, value = arg.partition("=")
+        if arg == "watch" or (flag in ("--watch", "--watchAll") and value.lower() not in ("false", "0")):
+            return True
+    return False
 
 
 def js_script_heavy(name: str) -> bool:
@@ -165,6 +169,20 @@ def never_builds(tool: str, args: list[str]) -> bool:
     return sub[0] in CARGO_OWN_LIGHT
 
 
+def load_buildq(*, optional: bool = False) -> bool:
+    if "buildq" not in sys.modules:
+        # Let the configured launcher select the same source or installed release as the CLI.
+        import runpy
+        try:
+            runpy.run_path(BUILDQ_BIN)
+        except (ImportError, OSError, SyntaxError) as error:
+            if optional:
+                return False
+            print(f"buildq-shim: cannot load buildq ({error}). Check the installation.", file=sys.stderr)
+            raise SystemExit(1) from error
+    return "buildq" in sys.modules
+
+
 def heavy(tool: str, args: list[str]) -> bool:
     if tool in ("xcodebuild", "swift", "swiftc", "xcrun"):
         # Common SDK lookups and version checks don't need the CLI or a daemon.
@@ -172,14 +190,7 @@ def heavy(tool: str, args: list[str]) -> bool:
                 or args[:1] in (["--version"], ["-version"], ["--find"], ["-find"], ["-f"])):
             return False
         # Use the same driver parser as the daemon. Other shims pay no package import cost.
-        if "buildq" not in sys.modules:
-            # Let the configured launcher select the same source or installed release as the CLI.
-            import runpy
-            try:
-                runpy.run_path(BUILDQ_BIN)
-            except (ImportError, OSError) as error:
-                print(f"buildq-shim: cannot load buildq ({error}). Check the installation.", file=sys.stderr)
-                raise SystemExit(1) from error
+        load_buildq()
         from buildq import tools
         return tools.apple_action(tool, args) is not None
     if tool == "ctest":
@@ -279,7 +290,7 @@ def heavy(tool: str, args: list[str]) -> bool:
 def passed_through(tool: str, args: list[str]) -> bool:
     """CI jobs and editors run their tools directly: CI has its own runners' limits, and an editor
     kills and restarts its checks far too often to queue them."""
-    if os.environ.get("BUILDQ_SHIM") == "off":
+    if os.environ.get("BUILDQ_SHIM") == "off" or os.environ.get("BUILDQ_FALLBACK_ACTIVE"):
         return True
     # A GitHub Actions job, not merely CI=true (which people set to turn watch modes off).
     if os.environ.get("GITHUB_ACTIONS") and os.environ.get("RUNNER_NAME"):
@@ -287,6 +298,13 @@ def passed_through(tool: str, args: list[str]) -> bool:
     # Skip the process-tree scan for light commands, particularly frequent xcrun probes.
     if not heavy(tool, args):
         return True
+    if os.environ.get("BUILDQ_JOB"):
+        # A stale ID in a terminal is not proof. Check the cgroup or live supervisor ancestry.
+        if not load_buildq(optional=True):
+            return False  # let the regular client verify the job
+        from buildq.client import inside_a_build
+        if inside_a_build():
+            return True
     pid = os.getppid()
     if sys.platform == "darwin":  # no /proc: one `ps` listing of every process's parent and name
         try:
@@ -347,7 +365,12 @@ def build_then_run(tool: str, args: list[str]) -> list[str] | None:
             # `dotnet run` takes `--project <path>` or `-p <path>` (while `-p <Name>=<Value>` and
             # `-p:<Name>=<Value>` are MSBuild properties); `dotnet build` takes `<path>` positionally
             # and accepts `-p:<Name>=<Value>` and `--no-restore`.
-            if a == "--project" and idx + 1 < len(raw):
+            flag = re.split("[:=]", a, maxsplit=1)[0]
+            if flag in ("--launch-profile", "-lp", "--environment", "-e"):
+                skip = a == flag
+            elif flag == "--no-launch-profile":
+                continue
+            elif a == "--project" and idx + 1 < len(raw):
                 build.append(raw[idx + 1])
                 skip = True
             elif a == "-p" and idx + 1 < len(raw):

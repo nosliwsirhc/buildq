@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 import os
+from pathlib import PurePath
 import re
 import shlex
 from types import MappingProxyType
@@ -227,19 +228,67 @@ def _cargo_global_env(granted: int, want: int, jobserver: str | None, test_threa
     return values
 
 
-def _cargo_target_dir(args: list[str], cwd: str, env: dict, *, require_explicit: bool = False) -> str | None:
-    """Resolve Cargo's target directory: `--target-dir` beats `CARGO_TARGET_DIR`, which beats
-    the workspace/crate `target/` walked up from `--manifest-path` (if given) or `cwd`."""
+def _cargo_toml(value: str, *, inline: bool = False) -> dict | None:
+    """Read an optional config or manifest without invoking Cargo in the daemon."""
+    import tomllib
+
+    try:
+        if inline:
+            return tomllib.loads(value)
+        if not os.path.isfile(value):
+            return None
+        with open(value, "rb") as f:
+            return tomllib.loads(f.read(1024 * 1024).decode())
+    except (OSError, ValueError, RecursionError):
+        pass  # leave configuration diagnostics to Cargo
+    return {}
+
+
+def _cargo_config_target(cwd: str, env: dict, overrides: list[str]) -> str | None:
+    """Cargo discovers configuration from the invocation directory, even with --manifest-path."""
+    def target_from(value: str, *, inline: bool = False) -> str | None:
+        build = (_cargo_toml(value, inline=inline) or {}).get("build")
+        target = build.get("target-dir") if isinstance(build, dict) else None
+        if isinstance(target, str) and target and "\0" not in target:
+            # Rust Path::parent ignores "." but preserves ".." components.
+            base = cwd if inline else PurePath(value).parent.parent
+            return os.path.join(base, target)
+        return None
+
+    # Cargo reads its dedicated variable before resolving the build.target-dir setting.
+    if env.get("CARGO_TARGET_DIR"):
+        return os.path.join(cwd, env["CARGO_TARGET_DIR"])
+    for value in reversed(overrides):
+        target = target_from(value, inline=True) if "=" in value else target_from(os.path.join(cwd, value))
+        if target:
+            return target
+    target = env.get("CARGO_BUILD_TARGET_DIR")
+    if target:
+        return os.path.join(cwd, target)
+    # Use the submitted job's home. A daemon or replay host may have its own config.
+    home = env.get("CARGO_HOME") or (os.path.join(env["HOME"], ".cargo") if env.get("HOME") else None)
+    directory = os.path.abspath(cwd)
+    while directory or home:
+        folder = os.path.join(directory, ".cargo") if directory else os.path.join(cwd, home)
+        path = os.path.join(folder, "config")
+        target = target_from(path if os.path.isfile(path) else path + ".toml")
+        if target or not directory:
+            return target
+        parent = os.path.dirname(directory)
+        directory = parent if directory != parent else ""
+    return None
+
+
+def _cargo_target_dir(args: list[str], cwd: str, env: dict) -> str | None:
+    """Resolve explicit flags, environment and Cargo config before the default workspace target/."""
     before = args[:args.index("--")] if "--" in args else args
     target_dirs = option_values(before, {"--target-dir"})
     if target_dirs:
         return os.path.join(cwd, target_dirs[-1])
-    target = env.get("CARGO_TARGET_DIR")
+    target = _cargo_config_target(cwd, env, option_values(before, {"--config"}))
     if target:
-        return os.path.join(cwd, target)
+        return target
     manifests = option_values(before, {"--manifest-path"})
-    if require_explicit and not manifests:
-        return None
     if manifests:
         mpath = os.path.abspath(os.path.join(cwd, manifests[-1]))
         start = os.path.dirname(mpath) if os.path.basename(mpath) == "Cargo.toml" or not os.path.isdir(mpath) else mpath
@@ -248,11 +297,32 @@ def _cargo_target_dir(args: list[str], cwd: str, env: dict, *, require_explicit:
     d = start
     root = None
     while True:
-        if os.path.exists(os.path.join(d, "Cargo.lock")):
+        # A member can still have a stale lockfile from a standalone build.
+        data = _cargo_toml(os.path.join(d, "Cargo.toml"))
+        if data is not None:
+            if root is None:
+                root = d
+                package = data.get("package")
+                pointer = package.get("workspace") if isinstance(package, dict) else None
+                if isinstance(pointer, str) and pointer and "\0" not in pointer:
+                    root = os.path.abspath(os.path.join(d, pointer))
+                    break
+            # Members share the closest workspace's output even before the first
+            # Cargo.lock is written. An excluded package keeps its own output.
+            workspace = data.get("workspace")
+            if isinstance(workspace, dict):
+                excluded = workspace.get("exclude")
+                if not isinstance(excluded, list) or not any(
+                    isinstance(p, str) and PurePath(root).is_relative_to(os.path.abspath(os.path.join(d, p)))
+                    for p in excluded
+                ):
+                    root = d
+                break
+        # Cargo may accept newer TOML syntax than Python. Keep the lockfile
+        # as evidence of the root when we couldn't read the manifest.
+        if not data and os.path.isfile(os.path.join(d, "Cargo.lock")):
             root = d
             break
-        if os.path.exists(os.path.join(d, "Cargo.toml")):
-            root = root or d
         parent = os.path.dirname(d)
         if parent == d:
             break
