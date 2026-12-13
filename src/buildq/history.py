@@ -28,6 +28,7 @@ class History:
         self.max_keys = max_keys
         self.by_key: collections.OrderedDict[str, collections.deque] = collections.OrderedDict()
         self.peaks: dict[str, dict[int, dict]] = {}  # key -> day -> that day's biggest run
+        self.last_oom: dict[str, dict] = {}  # a kill need not be that day's largest measurement
         self.lines = 0
         try:
             with open(path) as f:
@@ -66,6 +67,8 @@ class History:
         records = self.by_key.pop(key, None) or collections.deque(maxlen=self.KEEP)
         records.append(record)
         self.by_key[key] = records  # most recently used last
+        if record.get("oom") and (key not in self.last_oom or record["t"] >= self.last_oom[key]["t"]):
+            self.last_oom[key] = record
         day = int(record["t"] // 86400)
         peaks = self.peaks.setdefault(key, {})
         measured = record.get("mem_measured", True) is not False
@@ -78,11 +81,16 @@ class History:
         while len(self.by_key) > self.max_keys:
             gone, _ = self.by_key.popitem(last=False)
             self.peaks.pop(gone, None)
+            self.last_oom.pop(gone, None)
 
     def _retained(self, key: str) -> list[dict]:
         recent = list(self.by_key.get(key, ()))
         seen = {id(r) for r in recent}
-        return [r for r in self.peaks.get(key, {}).values() if id(r) not in seen] + recent
+        retained = [r for r in self.peaks.get(key, {}).values() if id(r) not in seen] + recent
+        killed = self.last_oom.get(key)
+        if killed and killed not in retained:
+            retained.insert(0, killed)
+        return retained
 
     def _bound(self) -> int:
         return 1000 + 2 * sum(len(self._retained(k)) for k in self.by_key)
@@ -157,7 +165,7 @@ class History:
         cutoff = now - cfg.history_days * 86400
         recent = [r for r in self.by_key.get(key, ()) if r["t"] >= cutoff][-cfg.history_runs:]
         cap = lane.mem_cap if cap_enforced else None
-        rigid = False
+        rigid = killed = False
         walls = sorted(float(r["wall"]) for r in recent if r.get("wall") and r.get("exit") == 0) or \
             sorted(float(r["wall"]) for r in recent if r.get("wall"))
         wall = walls[len(walls) // 2] if walls else None  # the median time of its successful runs
@@ -212,6 +220,8 @@ class History:
             else:
                 days = int(cfg.history_days) if float(cfg.history_days).is_integer() else cfg.history_days
                 source = f"largest peak in the last {days}d (last {len(recent)} run{'s' if len(recent) > 1 else ''})"
+        if killed:
+            source += ", previous memory kill"
         if cold:
             if lane.mem > mem:
                 mem, mem_cores = lane.mem, lane.cores

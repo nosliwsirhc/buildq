@@ -227,19 +227,56 @@ def _cargo_global_env(granted: int, want: int, jobserver: str | None, test_threa
     return values
 
 
-def _cargo_target_dir(args: list[str], cwd: str, env: dict, *, require_explicit: bool = False) -> str | None:
-    """Resolve Cargo's target directory: `--target-dir` beats `CARGO_TARGET_DIR`, which beats
-    the workspace/crate `target/` walked up from `--manifest-path` (if given) or `cwd`."""
+def _cargo_config_target(cwd: str, env: dict, overrides: list[str]) -> str | None:
+    """Cargo discovers configuration from the invocation directory, even with --manifest-path."""
+    import tomllib
+
+    def target_from(value: str, *, inline: bool = False) -> str | None:
+        try:
+            if inline:
+                data = tomllib.loads(value)
+            else:
+                if not os.path.isfile(value):
+                    return None
+                with open(value, "rb") as f:
+                    data = tomllib.loads(f.read(1024 * 1024).decode())
+            target = data.get("build", {}).get("target-dir")
+            if isinstance(target, str) and target and "\0" not in target:
+                base = cwd if inline else os.path.dirname(os.path.dirname(value))
+                return os.path.join(base, target)
+        except (OSError, ValueError, AttributeError, RecursionError):
+            pass  # leave configuration diagnostics to Cargo
+        return None
+
+    for value in reversed(overrides):
+        target = target_from(value, inline=True) if "=" in value else target_from(os.path.join(cwd, value))
+        if target:
+            return target
+    target = env.get("CARGO_TARGET_DIR") or env.get("CARGO_BUILD_TARGET_DIR")
+    if target:
+        return os.path.join(cwd, target)
+    home = env.get("CARGO_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".cargo")
+    directory = os.path.abspath(cwd)
+    while True:
+        folder = os.path.join(directory, ".cargo") if directory else os.path.join(cwd, home)
+        path = os.path.join(folder, "config")
+        target = target_from(path if os.path.isfile(path) else path + ".toml")
+        if target or not directory:
+            return target
+        parent = os.path.dirname(directory)
+        directory = parent if directory != parent else ""
+
+
+def _cargo_target_dir(args: list[str], cwd: str, env: dict) -> str | None:
+    """Resolve explicit flags, environment and Cargo config before the default workspace target/."""
     before = args[:args.index("--")] if "--" in args else args
     target_dirs = option_values(before, {"--target-dir"})
     if target_dirs:
         return os.path.join(cwd, target_dirs[-1])
-    target = env.get("CARGO_TARGET_DIR")
+    target = _cargo_config_target(cwd, env, option_values(before, {"--config"}))
     if target:
-        return os.path.join(cwd, target)
+        return target
     manifests = option_values(before, {"--manifest-path"})
-    if require_explicit and not manifests:
-        return None
     if manifests:
         mpath = os.path.abspath(os.path.join(cwd, manifests[-1]))
         start = os.path.dirname(mpath) if os.path.basename(mpath) == "Cargo.toml" or not os.path.isdir(mpath) else mpath

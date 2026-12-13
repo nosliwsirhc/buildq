@@ -13,7 +13,7 @@ order and starts every build that fits:
 | Cores | its minimum cores fit in what is free: `cpu_target` × cores − busy cores − cores that builds just started haven't reached yet + cores that resizable builds could give back. Skipped when nothing is running, so outside load can slow the queue but never stall it, and for lanes with `waits_for_cpu = false`. |
 | Pressure | memory pressure (PSI `full avg10`) ≤ `mem_psi_block` when available memory is low (under twice `mem_floor` or a quarter of RAM); CPU pressure (`some avg10`) ≤ `cpu_psi_block` while a build runs (not for lanes with `waits_for_cpu = false`) |
 | Count | fewer than `max_jobs` builds run, not counting up to `extra_jobs` of its own lane |
-| Disk | every filesystem it writes to has at least `disk_floor` free (a size, or a percentage of that filesystem's size, such as `"20%"`): its directory's, its `CARGO_TARGET_DIR`'s and `TMPDIR`'s, buildq's state directory's, and, for an image build (docker, podman, buildah), the container storage's (`container_storage`). This gates starts only: builds already running can still write below it. |
+| Disk | every filesystem it writes to has at least `disk_floor` free (a size, or a percentage of that filesystem's size, such as `"20%"`): its directory's, its selected output folder's and `TMPDIR`'s, buildq's state directory's, and, for an image build (docker, podman, buildah), the container storage's (`container_storage`). This gates starts only: builds already running can still write below it. |
 | Workspace | in an exclusive lane, no other build of that lane or of its `workspace_group` runs in its workspace (its `CARGO_TARGET_DIR`, or its git worktree), and the workspace isn't held for a build of the group that goes first (one that has waited longest, or a CI job's with `ci_first`); they would only fight over the build directory |
 
 ## Order
@@ -280,8 +280,14 @@ and the daemon log say how long a build waited on memory and whether it went ove
 a command that keeps doing so is being slowed by its cap, which is worth raising if the machine
 has the room.
 
-An exclusive lane (the default) runs one build per workspace: its `CARGO_TARGET_DIR`, or its git
-worktree. Exclusive lanes with the same `workspace_group` share that rule. A lane's group is its
+An exclusive lane (the default) runs one build per workspace. Cargo builds with the same
+target directory share a workspace, including plain builds and explicit manifests. Buildq
+checks `--target-dir`, `--config`, `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, and
+`build.target-dir` in Cargo config files before looking for the default `target` folder.
+It looks up config from the invoking directory. Scripts can share the Cargo lock. Tools
+such as Go, Ruff and pytest ignore an inherited Cargo lock. The fallback is the git worktree.
+
+Exclusive lanes with the same `workspace_group` share that rule. A lane's group is its
 own name unless it says otherwise, so `workspace_group = "heavy"` joins the heavy lane's group. A
 group named with `workspace_group` must be shared with another lane (naming the lane itself is the
 default), and every lane in it must be exclusive.

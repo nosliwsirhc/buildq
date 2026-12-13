@@ -115,8 +115,9 @@ class Ticket:
         self.pid_start = None
         self.nice = None
         self._pids: list[int] = []
-        self._own_stopped: bool | None = None
-        self._all_stopped: bool | None = None
+        self.stop_sample_at: float | None = None
+        self.stop_sample: dict | None = None
+        self.stall_warned = False
         self._frozen_procs: dict[int, int] = {}
         self._mem_sample_ok: bool = True
         self.cap_killed = False
@@ -260,6 +261,24 @@ class Ticket:
     def est_cores(self) -> float:
         return self.granted if self.state in ("starting", "running") and self.granted else self.need
 
+    def average_grant(self, wall: float) -> float:
+        # CPU totals can cover a daemon outage, but allocation samples cannot.
+        # Avoid teaching history that the build ignored its grant during that gap.
+        if self.observed_gap or wall <= 0 or not self.grant_area:
+            return self.max_granted
+        return self.grant_area / wall
+
+    def output_paths(self) -> list[str]:
+        paths = self.disk_paths or [self.cwd]
+        if self.workspace_base and self.workspace_base.startswith("target:"):
+            # The selected copy may be on a different mount, including on a retry.
+            output = (self.workspace or self.workspace_base)[len("target:"):]
+            return [*paths, commands.existing_parent(output)]
+        return paths
+
+    def wait_seconds(self) -> dict[str, float]:
+        return {reason: round(seconds, 1) for reason, seconds in self.waited_by.items()}
+
     def record(self) -> dict:
         return {k: getattr(self, k) for k in self.PERSIST}
 
@@ -333,8 +352,8 @@ class Ticket:
             swap = proc_sample["swap"]
             oom = (self.oom_base or 0) + self.oom_kills
             self._pids = proc_sample.get("pids") or []
-            self._own_stopped = proc_sample.get("own_stopped")
-            self._all_stopped = proc_sample.get("all_stopped")
+            self.stop_sample_at = now
+            self.stop_sample = {k: proc_sample.get(k) for k in ("own_stopped", "all_stopped", "any_descendant_stopped")}
             waits = None
         else:
             return
@@ -442,7 +461,7 @@ class Ticket:
             "mem_high": self.mem_high, "source": self.source, "caller": self.caller,
             "thread_id": self.thread_id, "from_ci": bool(self.from_ci),
             "agent": self.agent_now if self.state == "queued" else None,
-            "frozen": self.frozen,
+            "frozen": self.frozen, "memory_stall": self.stall_warned,
             "requeues": self.requeues, "ci_stops": self.ci_stops, "yields_to": self.yields_to,
             "source_changed": self.source_changed, "attempt_offsets": self.attempt_offsets,
             "source_verified": self.source_verified,
@@ -453,7 +472,7 @@ class Ticket:
             "log": self.log, "dir": self.dir, "outside": self.flock[0] if self.flock else None,
             "cancel_requested": self.cancel_requested, "runner": self.runner, "timeout": self.timeout,
             # for `buildq top`: where to read it, and what it fills
-            "cg": self.cg, "pid": self.pid, "write_dirs": self.write_dirs, "disk_paths": self.disk_paths, "swap_now": self.swap_now, "waited_by": self.waited_by,
+            "cg": self.cg, "pid": self.pid, "write_dirs": self.write_dirs, "disk_paths": self.output_paths(), "swap_now": self.swap_now, "waited_by": self.wait_seconds(),
             "peak_at": round(self.peak_at, 1), "release_at": self.release_at, "release_hold": self.release_hold,
             "released": bool(self.released and not self.release_revoked),
             "growth": int(self.growth_now) if self.state in ("starting", "running") else 0,

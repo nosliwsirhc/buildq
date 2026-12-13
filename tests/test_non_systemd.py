@@ -432,11 +432,14 @@ class FallbacksUnit(unittest.TestCase):
             r_fd, w_fd = os.pipe()
             try:
                 env = {"PATH": tmp, "BUILDQ_CORES": "99", "MAKEFLAGS": "-j8 --jobserver-auth=fifo:/tmp/js"}
+                env["CARGO_MAKEFLAGS"] = env["MAKEFLAGS"]
                 out_fd = supervisor._downgrade_old_make_fifo(["make", "all"], tmp, env, w_fd,
-                                                              granted=3, directory=tmp)
+                                                              granted=3, directory=tmp, jobserver="/tmp/js")
                 self.assertIsNone(out_fd)
                 # Uses ticket grant (3), not caller-overridable BUILDQ_CORES (99), and marks make_fixed.json.
                 self.assertEqual(env["MAKEFLAGS"], "-j3")
+                self.assertNotIn("CARGO_MAKEFLAGS", env)
+                self.assertEqual(env["CARGO_BUILD_JOBS"], "3")
                 self.assertTrue(os.path.isfile(os.path.join(tmp, "make_fixed.json")))
                 # Verify _effective_wrapper_cwd handles -CDIR, non-chaining repeated -C, and -u/--unset before -C.
                 self.assertEqual(supervisor._effective_wrapper_cwd(["env", "-Ca", "-Cb", "make"], 3, "/base"), "/base/b")

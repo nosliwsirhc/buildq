@@ -855,6 +855,7 @@ class DirectRunner:
         catch forks, recording all stopped identities on the ticket, then stop the supervisor.
         On thaw: resume the supervisor and every tracked stopped identity plus any current tree
         descendants."""
+        ticket.stop_sample_at = None
         tracked = getattr(ticket, "_frozen_procs", None)
         if not isinstance(tracked, dict):
             tracked = {}
@@ -884,8 +885,8 @@ class DirectRunner:
                 machine.pidfd_signal(pid, start, signal.SIGCONT)
         return None
 
-    def freeze_state(self, ticket) -> tuple[bool | None, bool | None, bool]:
-        info = machine.proc_tree_info(ticket.pid, ticket.pid_start, ticket.id)
+    def freeze_state(self, ticket, *, sample: dict | None = None) -> tuple[bool | None, bool | None, bool]:
+        info = sample if sample is not None else machine.proc_tree_info(ticket.pid, ticket.pid_start, ticket.id)
         own = info["own_stopped"]
         took = info["all_stopped"]
         if own is None:

@@ -1438,6 +1438,26 @@ class ShimRules(unittest.TestCase):
         words = command.split()
         return self.shim.never_builds(words[0], words[1:])
 
+    def test_one_shot_watch_flags_and_run_only_options(self):
+        self.assertTrue(self.shim.heavy("npx", ["jest", "--watch=false"]))
+        self.assertTrue(self.shim.heavy("npx", ["jest", "--watchAll=0"]))
+        self.assertFalse(self.shim.heavy("npx", ["jest", "--watchAll=true"]))
+        args = ["run", "--launch-profile", "Dev", "--environment", "A=1", "-lp=Other", "-e", "B=2",
+                "--no-launch-profile", "--project", "app.csproj", "--no-restore", "--", "--program-flag"]
+        self.assertEqual(self.shim.build_then_run("dotnet", args), ["build", "app.csproj", "--no-restore"])
+        self.assertEqual(args[-1], "--program-flag")
+
+    def test_nested_runs_skip_the_second_handoff_only_after_verification(self):
+        with mock.patch.dict(os.environ, {"BUILDQ_JOB": "inherited"}, clear=True), \
+             mock.patch.object(client, "inside_a_build", return_value=True) as inside:
+            self.assertTrue(self.shim.passed_through("cargo", ["run"]))
+            inside.assert_called_once()
+            inside.return_value = False
+            with mock.patch.object(os, "getppid", return_value=1):
+                self.assertFalse(self.shim.passed_through("cargo", ["run"]))
+        with mock.patch.dict(os.environ, {"BUILDQ_FALLBACK_ACTIVE": "1"}, clear=True):
+            self.assertTrue(self.shim.passed_through("cargo", ["run"]))
+
     def test_cargo_commands_that_never_compile_run_at_once(self):
         for command in ("cargo fmt", "cargo fmt --check -p api", "cargo +nightly fmt", "cargo -C sub tree",
                         "/home/u/.cargo/bin/cargo metadata --format-version 1", "cargo update -p x",

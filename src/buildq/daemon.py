@@ -180,6 +180,8 @@ class Daemon(GitHubMixin, SchedulerMixin):
         runner = self.runner_of(t)
         if runner.name != "systemd":
             return runner.unit_state(t)
+        if not t.unit:
+            return "gone"  # interrupted before the runner was prepared
         return self.query(("unit-state", self.attempt(t)), runner.unit_state, self.snapshot(t))
 
     def result_of(self, t: Ticket):
@@ -417,8 +419,14 @@ class Daemon(GitHubMixin, SchedulerMixin):
                 self.submit_outcome = {how: True} if how in ("joined", "reused") else {}
                 return earlier, None
         tid = str(uuid.uuid4())
+        # Resolve defaults before planning. A shared target must lock the same folder
+        # whether it came from the caller or the daemon's configuration.
+        job_env = dict(env)
+        for key, value in self.cfg.env.items():
+            job_env.setdefault(key, value.replace("{id}", tid))
         t = Ticket(tid, argv, cwd, lane_name,
-                   commands.command_key(argv, cwd, lane_name, self.cfg.script_labels, env=env, key_env=self.cfg.key_env),
+                   commands.command_key(argv, cwd, lane_name, self.cfg.script_labels, env={**self.cfg.env, **env},
+                                        key_env=self.cfg.key_env),
                    now, os.path.join(self.tickets_dir, tid))
         try:
             t.priority = common.number(msg.get("priority") or 0, "priority", -1000, 1000, integer=True)
@@ -459,9 +467,9 @@ class Daemon(GitHubMixin, SchedulerMixin):
         # here, so a retry that joins another build uses it up too.
         place = self.vacated.pop((cwd, tuple(argv), lane_name, t.caller), None) if t.caller else None
         source = commands.sane_source(msg.get("source"))
-        effective_env = {**self.cfg.env, **env} if self.cfg.env else env
-        if source and source.get("repo") and commands.paths_inside(argv, cwd, source["repo"], effective_env):
-            settings = [t.timeout, t.umask, t.rlimits, t.cores_given, t.mem_given, self.cfg.env]
+        if source and source.get("repo") and commands.paths_inside(argv, cwd, source["repo"], job_env):
+            settings = [t.timeout, t.umask, t.rlimits, t.cores_given, t.mem_given, self.cfg.env,
+                        t.slots, t.restartable]
             t.source, t.dedupe = source, commands.dedupe_key(source, argv, cwd, lane_name, env, settings)
         elif source:
             t.source = source  # shown, but a command that reaches outside the tree matches nothing
@@ -481,7 +489,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
                     earlier.wanted_at = now
                 self.save(earlier)
                 return earlier, None
-        t.workspace = commands.workspace_of(cwd, env, argv)
+        t.workspace = commands.workspace_of(cwd, job_env, argv)
         if t.slots > 1:
             t.workspace_base = t.workspace  # the queue offers it a free copy each time it looks (scheduler)
         if isinstance(submission, str) and len(submission) <= 100:
@@ -493,16 +501,15 @@ class Daemon(GitHubMixin, SchedulerMixin):
         elif agent:
             t.agents = {t.submission or f"anon-{tid}": agent}
         t.git_env = {k: v for k, v in env.items() if GIT_ENV.fullmatch(k)}
-        t.cold = commands.is_cold(argv, cwd, env)
+        t.cold = commands.is_cold(argv, cwd, job_env)
         t.max_log = self.cfg.max_log
-        job_env = dict(env)
-        for key, value in self.cfg.env.items():
-            job_env.setdefault(key, value.replace("{id}", tid))
         job_env["BUILDQ_JOB"] = tid
         job_env.pop("BUILDQ_SLOT", None)  # a caller's own (it ran in a copy): set again at start if this has slots
         job_env["BUILDQ_TICKET"] = tid
-        t.disk_paths = commands.disk_paths_of(cwd, job_env, argv)  # (configured defaults included: a TMPDIR elsewhere counts)
-        t.write_dirs = commands.write_dirs_of(cwd, job_env, argv)
+        target = t.workspace[len("target:"):] if t.workspace.startswith("target:") else None
+        # A slotted target is checked separately, after offer_slot chooses the actual copy.
+        t.disk_paths = commands.disk_paths_of(cwd, job_env, argv, target="" if target and t.workspace_base else target)
+        t.write_dirs = commands.write_dirs_of(cwd, job_env, argv, target=target)
         try:
             os.makedirs(t.dir)
             common.write_json(os.path.join(t.dir, "env.json"), job_env)
@@ -555,11 +562,12 @@ class Daemon(GitHubMixin, SchedulerMixin):
             self.submit_outcome = {"joined": True}
             common.log(f"{x.id} is already {x.state} for the same command on the same source; a new submission joins it")
             return x
-        passed = [x for x in same if x.state == "succeeded" and x.source_verified and x.ended
-                  and now - x.ended <= self.cfg.reuse_window]
-        if not passed:
+        # A failed rerun supersedes an older pass. On a tie prefer running again.
+        last = max((x for x in same if x.state in FINISHED and x.ended),
+                   key=lambda x: (x.ended, x.submitted, x.state != "succeeded"), default=None)
+        if (last is None or last.state != "succeeded" or not last.source_verified
+                or now - last.ended > self.cfg.reuse_window):
             return None
-        last = max(passed, key=lambda x: x.ended)
         reuse = msg.get("reuse")
         if reuse is True or (reuse is None and commands.reusable_check(t.argv)):
             self.submit_outcome = {"reused": True}
@@ -797,7 +805,8 @@ class Daemon(GitHubMixin, SchedulerMixin):
         t.nice = None
         t.cap_killed = False
         t._pids = []
-        t._own_stopped = t._all_stopped = None
+        t.stop_sample_at = t.stop_sample = None
+        t.stall_warned = False
         t.started_max_cores = t.max_granted  # (the row describes the last attempt that started)
         t.ended_rule = self.cfg.scale_mem_with_cores
         t.granted = t.max_granted = t.tokens_out = 0
@@ -925,6 +934,10 @@ class Daemon(GitHubMixin, SchedulerMixin):
             if t.state == "starting" and not self.check_starting(t, now):
                 continue
             t.measure(now, proc_sample=proc_snap.get(t.id))
+            if (t.started and not t.stall_warned and not t.frozen and not t.requeue_pending
+                    and common.slowed_by_high(t.mem_high, t.mem_wait_some, now - t.started - t.frozen_attempt)):
+                t.stall_warned = True
+                self.broadcast(t, now)
             if t.release_dirty:  # a take-back is saved at once, so a crash can't bring the decision back
                 t.release_dirty = False
                 self.save(t)
@@ -1061,7 +1074,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
                 # The runner has neither the service nor a job to start it, and no supervisor read
                 # its environment: it never started. Queue it again, clearing any failed unit/cgroup
                 # of that name first, so the next launch can use it.
-                if runner.name == "systemd":
+                if runner.name == "systemd" and t.unit:
                     if self.query(("reset-failed", self.attempt(t)), machine.reset_failed_unit, t.unit) is PENDING:
                         return False  # the build stays starting until the name is free
                 else:
@@ -1073,6 +1086,12 @@ class Daemon(GitHubMixin, SchedulerMixin):
                 self.drop_queries(t)  # (this attempt is over)
                 t.state, t.started, t.unit, t.cg, t.exec_argv, t.granted, t.elastic = "queued", None, None, None, None, 0, False
                 t.ran_in = None  # (it ran in no copy)
+                env = common.read_json(os.path.join(t.dir, "env.json"))
+                t.env = env if isinstance(env, dict) else None
+                t.observed_gap = False  # no part of this attempt ran unwatched
+                t.last_grant_t, t.grant_area = None, 0.0
+                t.queued_at = t.wait_mark = now
+                t.reason_cat = "restart"
                 self.save(t)
                 common.log(f"requeued {t.id}: it hadn't started when the daemon stopped")
             else:
@@ -1163,6 +1182,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
             t.frozen_attempt += max(0.0, now - t.frozen_at)
             t.frozen, t.frozen_at = False, None
         if not t.started and t.queued_at:
+            self.add_wait(t, now)
             t.wait_total += max(0.0, now - t.queued_at)  # it ends without having run: all of it was waiting
         # Time spent paused is neither how long it takes nor time its cores were used.
         wall = max(now - (t.started or now) - (t.frozen_attempt if t.started else 0.0), 0.0)
@@ -1202,7 +1222,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
             t.mem_peak = t.mem_peak or 0  # too quick to sample: it needed little, and that is worth knowing
         learn = own_oom or (exit_code is not None and exit_code < 128 and (t.measured or wall < 2))
         if learn and not t.cancel_requested and not timed_out:
-            given = round(t.grant_area / wall, 1) if wall > 0 and t.grant_area else t.max_granted
+            given = round(t.average_grant(wall), 1)
             try:
                 self.history.add({
                     "key": t.key, "lane": t.lane, "t": round(time.time()), "wall": round(wall, 1), "exit": exit_code,
@@ -1295,7 +1315,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
             "max_cores": t.max_granted or t.started_max_cores or None,
             "rigid": int(bool(t.start_rigid)) if t.start_rule else None,
             "peak_swap": t.peak_swap if whole else None, "tail_used": t.tail_used if whole else None,
-            "waited_by": json.dumps(t.waited_by, separators=(",", ":"), sort_keys=True),
+            "waited_by": json.dumps(t.wait_seconds(), separators=(",", ":"), sort_keys=True),
             "est_mem": t.est_mem, "est_src": t.est_src, "mem_peak": max(t.mem_peak, t.attempts_peak),
             "peak_at": round(t.peak_at, 1) if whole else None, "tail": t.tail if whole else None,
             "profile": json.dumps(profile) if profile else None, "released": int(t.released),
@@ -1307,7 +1327,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
             "past_peak_freed": round(t.past_peak_freed / (1 << 30) / 3600, 3), "past_peak_unknown": t.past_peak_unknown,
             "past_peak_released": t.past_peak_released,
             "observed_gap": int(t.observed_gap),
-            "cores_granted": round(t.grant_area / wall, 2) if wall > 0 and t.grant_area else t.max_granted,
+            "cores_granted": round(t.average_grant(wall), 2),
             "avg_cores": round(t.avg_cores, 2), "peak_cores": round(t.peak_cores, 2),
             "cpu_seconds": round(t.attempts_cpu + max(0, t.cpu_usec - (t.cpu_usec_base or 0)) / 1e6, 1),
             "requeues": t.requeues, "ci_stops": t.ci_stops,

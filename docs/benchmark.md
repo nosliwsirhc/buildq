@@ -141,7 +141,8 @@ as a step that holds until the next).
 | `ci`, `caller` | a CI job's build, and who submitted it (a runner, a session) |
 | `wall`, `avg_cores` | how long it ran, and how many cores it kept busy on average |
 | `peak_mem`, `profile` | its peak memory in bytes, and the most memory in each tenth of its run in MiB |
-| `workspace` | optional: a target folder it shares with other builds, which then take turns |
+| `workspace` | optional shared output identity, for any tool. Builds in the same exclusive group take turns. A trace records the copy actually used. |
+| `slots` | optional, for the buildq policy. Give jobs the same base `workspace` and set this to 2 or 3 to compare how many can run together when they may choose a free copy. A numbered folder alone stays fixed. |
 | `cancel_at`, `unfinished` | optional: cancel it this many seconds after its submission, as it was (#40); and, with `unfinished`, it never ends by itself before that (only part of its run is known) |
 | `exit`, `restartable`, `timeout_s`, `cold` | optional: its exit code, `--restartable`, a CI job's time limit (default 50 minutes; `export` writes a longer one for a CI build that really ran to its end past that), and whether cargo builds from scratch |
 | `history`, `history_peak` | optional: give its command a history of three earlier runs, of `history_peak` bytes |

@@ -139,6 +139,11 @@ class SchedulerMixin:
         lane = self.cfg.lanes.get(t.lane)
         return not (lane and lane.may_pass_held) and now - t.submitted >= self.cfg.ci_deadline
 
+    def full_hold(self, t: Ticket, now: float) -> bool:
+        """A promised turn protects both its capacity and its workspace from faster lanes."""
+        return (self.waited_out(t, now) or self.ci_due(t, now)
+                or (t.from_ci and t.id in self.room_made and now - self.room_made[t.id] < self.ROOM_PAUSE))
+
     def starving(self, t: Ticket, now: float) -> bool:
         """It has waited out its turn, or (with ci_first) it comes from a CI job, which has a time
         limit of its own and holds up a merge or a release: it goes first, and the room it needs is
@@ -316,7 +321,11 @@ class SchedulerMixin:
         stopped, if shed_memory is on. With no request pending, the ticket follows the build's own
         setting (a freeze that landed late; a thaw from before a restart)."""
         for t in builds:
-            own, took, parent_frozen = self._runner_freeze_state(self.runner_of(t), t)
+            runner = self.runner_of(t)
+            if isinstance(runner, runners.DirectRunner) and t.stop_sample_at == now and t.freeze_asked is None:
+                own, took, parent_frozen = runner.freeze_state(t, sample=t.stop_sample)
+            else:
+                own, took, parent_frozen = self._runner_freeze_state(runner, t)
             if t.freeze_asked is None:
                 if own is None:
                     if t.frozen and t.frozen_at is None:
@@ -426,6 +435,7 @@ class SchedulerMixin:
             t.frozen_attempt += max(0.0, now - t.frozen_at)
         t.frozen, t.frozen_at, t.freeze_asked = False, None, None
         t.requeue_pending = True
+        self.save(t)  # a disconnected follower may see the supervisor's result as soon as we stop it
         self.stop(t, now, force=True)  # SIGKILL reaches frozen processes too
         self.save(t)
         self.broadcast(t, now)
@@ -551,7 +561,7 @@ class SchedulerMixin:
         disk_floor (a size) or, given as a percentage, disk_floor_share of that filesystem's own
         size. A path whose filesystem can't be read is skipped. The floor gates starts only: builds
         already running can still write below it."""
-        paths = [*(t.disk_paths or [t.cwd]), self.state_dir]
+        paths = [*t.output_paths(), self.state_dir]
         remote = str((t.env or {}).get("DOCKER_HOST") or (t.env or {}).get("CONTAINER_HOST") or "")
         if tools.uses_container_storage(commands._tool_and_args(t.argv)[0]) and not remote.startswith(("tcp:", "ssh:")):
             for path in self.cfg.container_storage:  # (a build on a remote engine writes there, not here)
@@ -586,7 +596,7 @@ class SchedulerMixin:
         """Count the time since the last pass as waited for the reason the ticket had then."""
         if t.wait_mark is not None and now > t.wait_mark:
             reason = t.wait_key or t.reason_cat or "new"
-            t.waited_by[reason] = round(t.waited_by.get(reason, 0.0) + (now - t.wait_mark), 1)
+            t.waited_by[reason] = t.waited_by.get(reason, 0.0) + (now - t.wait_mark)
         t.wait_mark = now
 
     def save_queued(self, now: float) -> None:
@@ -750,7 +760,8 @@ class SchedulerMixin:
         ramping = sum(max(0.0, t.est_cores - t.cores_now) for t in running
                       if t.started and now - t.started < cfg.ramp_seconds)
         # Cores that resizable builds could hand back, down to their minimum.
-        shrinkable = sum(max(0, t.granted - t.need) for t in running if t.elastic and not t.rigid)
+        shrinkable = sum(max(0, t.granted - t.need) for t in running if t.elastic and not t.rigid
+                         and not t.frozen and t.freeze_asked is None)
         ours_now = sum(t.mem_now for t in running if not t.flock)
         free_mem = m.mem_available - growth - cfg.mem_floor
         cpu_cap = cfg.cpu_target * m.ncpu
@@ -821,7 +832,7 @@ class SchedulerMixin:
             elif lane.exclusive and (holder := self.workspace_holder(
                     busy_workspaces, lane.workspace_group, t.workspace, weight, now)) is not None:
                 what = ("is running" if holder.state != "queued" else
-                        "is a CI job's, which goes first, and is held" if not self.waited_out(holder, now)
+                        "is a CI job's, which goes first, and is held" if not self.full_hold(holder, now)
                         else "has waited longest and is held")
                 if holder.state == "queued":
                     t.wait_key = "workspace-held"
@@ -839,7 +850,7 @@ class SchedulerMixin:
                 # holds its own room and workspace, so builds behind it can't pass it there.
                 # (Not one that couldn't fit even with every build of ours gone: that would stop
                 # everything else for nothing.)
-                holds = (holder.state == "queued" and not self.waited_out(holder, now) and self.waited_out(t, now)
+                holds = (holder.state == "queued" and not self.full_hold(holder, now) and self.full_hold(t, now)
                          and t.est_mem <= m.mem_available + ours_now - cfg.mem_floor)
             elif m.psi_mem > cfg.mem_psi_block and self.memory_scarce():
                 reason = ("memory-pressure", f"memory pressure is {m.psi_mem:.0f}% (no new build above "
@@ -848,8 +859,11 @@ class SchedulerMixin:
                     min(n, self.lane(name).extra_jobs) for name, n in per_lane.items()) >= cfg.max_jobs:
                 # Up to extra_jobs builds of a lane run on top of max_jobs, so a lane of quick builds
                 # is never kept waiting for a turn by slow ones; past those it shares the rest.
+                # A count limit alone never authorizes stopping another build.
+                lack = t.est_mem - (free_mem - hm)
+                detail = f", also short of {common.fmt_size(lack)} of memory" if lack > 0 else ""
                 reason = ("max-jobs", f"{count} build{'s are' if count != 1 else ' is'} running, the most "
-                                      f"allowed (max_jobs = {cfg.max_jobs})")
+                                      f"allowed (max_jobs = {cfg.max_jobs}){detail}")
             elif t.est_mem > free_mem - hm:
                 t.short_by = t.est_mem - (free_mem - hm)  # (unless no stopped build could free it, below)
                 t.short_hm = hm
@@ -910,9 +924,7 @@ class SchedulerMixin:
             if holds and not passes and self.starving(t, now):
                 t.held = True
                 cores = t.need if lane.waits_for_cpu else 0  # it would start without that room
-                room_ready = (t.from_ci and t.id in self.room_made
-                              and now - self.room_made[t.id] < self.ROOM_PAUSE)
-                if self.waited_out(t, now) or self.ci_due(t, now) or room_ready:
+                if self.full_hold(t, now):
                     held_mem += t.est_mem
                     held_cpu += cores
                     held_n_mem += 1
@@ -924,8 +936,8 @@ class SchedulerMixin:
                 if lane.exclusive and t.workspace:  # and its workspace: a quicker lane mustn't keep taking it
                     key = (lane.workspace_group, t.workspace)
                     current = busy_workspaces.get(key)
-                    if current is None or (current.state == "queued" and not self.waited_out(current, now)
-                                           and self.waited_out(t, now)):  # a full hold over a CI job's weak one
+                    if current is None or (current.state == "queued" and not self.full_hold(current, now)
+                                           and self.full_hold(t, now)):  # a full hold over a CI job's weak one
                         busy_workspaces[key] = t
         self.budget.update(held_mem=held_mem + sum(mem for _, mem, _ in ci_holds),
                            held_cores=held_cpu + sum(cores for _, _, cores in ci_holds))
@@ -934,7 +946,7 @@ class SchedulerMixin:
         """The build that keeps `workspace` from a build of this weight, or None if it is free to it.
         A CI job's build held by ci_first binds only builds of its priority or lower."""
         holder = busy.get((group, workspace)) if workspace else None
-        if holder is None or (holder.state == "queued" and not self.waited_out(holder, now)
+        if holder is None or (holder.state == "queued" and not self.full_hold(holder, now)
                               and weight > self.weight(holder)):
             return None
         return holder
@@ -949,7 +961,7 @@ class SchedulerMixin:
         free = [c for c in copies if (group, c[1]) not in busy]
         passable = [c for c in copies if self.workspace_holder(busy, group, c[1], weight, now) is None]
         held = sorted((c for c in copies if busy[(group, c[1])].state == "queued"),  # a weak hold first
-                      key=lambda c: self.waited_out(busy[(group, c[1])], now)) if not passable else []
+                      key=lambda c: self.full_hold(busy[(group, c[1])], now)) if not passable else []
         t.slot, t.workspace = (free or passable or held or copies)[0]
 
     def build_env(self, t: Ticket, caller_env: dict | None = None) -> dict:
@@ -964,7 +976,7 @@ class SchedulerMixin:
         self.add_wait(t, now)
         t.wait_mark = None
         t.state = "starting"
-        t.started = now
+        t.started = t.last_grant_t = now
         t.wait_total += max(0.0, now - (t.queued_at or t.submitted))
         t.runner = self.runner.name
         t.oom_base = 0
@@ -1069,7 +1081,6 @@ class SchedulerMixin:
                           for k in range(1, t.slots + 1)}
                 mine = t.workspace[len("target:"):]
                 t.write_dirs = list(dict.fromkeys(mine if d in copies else d for d in t.write_dirs))
-                t.disk_paths = list(dict.fromkeys(mine if d in copies else d for d in t.disk_paths))
             common.write_json(os.path.join(t.dir, "parallel.json"), parallel)
             t.nice = None
             if self.runner.name == "direct":
@@ -1078,6 +1089,13 @@ class SchedulerMixin:
                 _, hints = runners.translate_cgroup_properties(lane, self.machine.mem_total or 1)
                 t.nice = hints.get("nice")
             self.runner.prepare(t, self.cfg.slice)
+        except Exception as e:
+            # Nothing has launched. A single bad tool rewrite must not leave a phantom
+            # starting ticket that breaks later runner queries.
+            common.log(f"couldn't prepare {t.id}:\n{traceback.format_exc()}")
+            self.finalize(t, now, None, error=f"couldn't start the build: {e}")
+            return
+        try:
             self.save(t)  # with its service's name, before it exists
             t.launcher, running = self.runner.launch(t, lane, self.cfg.slice)
             t.ran_in = t.workspace  # (launched: the history shows this copy from now on)
@@ -1120,7 +1138,7 @@ class SchedulerMixin:
                 ):
                     t.elastic = t.js.used = True
         elastic = [t for t in self.active() if t.js is not None and t.elastic and t.state == "running"
-                   and not t.cancel_requested]
+                   and not t.cancel_requested and not t.frozen and t.freeze_asked is None]
         if not elastic:
             return
         ramping = sum(max(0.0, t.est_cores - t.cores_now) for t in self.active()

@@ -120,6 +120,17 @@ class Replay(SimCase):
         first, second = sorted(s.records.values(), key=lambda r: r["submitted"])
         self.assertGreaterEqual(second["first_start"], first["ended"])
 
+    def test_recorded_non_cargo_locks_and_explicit_workspace_copies(self):
+        for copies in (1, 2, 3):
+            jobs = [scenarios.build(i, ("dotnet", "build"), 2, 100, 2, repo="app", caller=f"s{i}",
+                                    workspace="same", history=True) for i in range(3)]
+            for job in jobs:
+                job["slots"] = copies
+            _, s = sim.simulate(scenario(jobs), CONFIG, BUILDQD, name=f"sim_copies_{copies}")
+            records = list(s.records.values())
+            first_end = min(r["ended"] for r in records)
+            self.assertEqual(sum(r["first_start"] < first_end for r in records), copies)
+
     def test_a_tenth_with_no_sample_isnt_zero_memory(self):
         job = sim.Job.__new__(sim.Job)
         job.spec = {"wall": 47, "profile": [1024, 0, 1024, 0, 1024, 0, 1024, 0, 1024, 0]}

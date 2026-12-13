@@ -231,7 +231,7 @@ def _resolve_in_cwd(target: str, eff_cwd: str, eff_path: str | None) -> str | No
 
 def _downgrade_old_make_fifo(argv: list[str], cwd: str, env: dict[str, str], jobserver_fd: int | None,
                              granted: int | None = None, directory: str | None = None,
-                             cancel_flag: list[int] | None = None) -> int | None:
+                             cancel_flag: list[int] | None = None, jobserver: str | None = None) -> int | None:
     """Inside the confined build, detect GNU Make < 4.4 which aborts on `--jobserver-auth=fifo:`.
     Uses the build's effective cwd (`env -C`) and PATH, runs in its own process group honoring
     cancellation, replaces fifo flags with `-j<granted>` from the ticket (not caller-overridable
@@ -331,6 +331,19 @@ def _downgrade_old_make_fifo(argv: list[str], cwd: str, env: dict[str, str], job
         cleaned = re.sub(r"(?:^|\s)-j\d+\s+--jobserver-auth=fifo:\S+", f" -j{fixed_j}", val)
         cleaned = re.sub(r"(?:^|\s)--jobserver-auth=fifo:\S+", "", cleaned).strip()
         env[var] = cleaned
+    # Cargo prefers this variable to MAKEFLAGS. Drop only our own stale FIFO,
+    # retaining the caller's flags and assignments.
+    cargo = env.get("CARGO_MAKEFLAGS", "")
+    if jobserver:
+        ours = r"(?:^|\s)-j\d+\s+--jobserver-auth=fifo:" + re.escape(jobserver) + r"(?=\s|$)"
+        options, assignments = commands.split_make_flags(cargo)
+        rest, removed = re.subn(ours, "", options)
+        if removed:
+            if rest.strip() or assignments is not None:
+                env["CARGO_MAKEFLAGS"] = rest.strip() + (f" -- {assignments}" if assignments is not None else "")
+            else:
+                env.pop("CARGO_MAKEFLAGS", None)
+            env.setdefault("CARGO_BUILD_JOBS", fixed_j)
     if directory:
         try:
             common.write_json(os.path.join(directory, "make_fixed.json"), {"granted": int(fixed_j)})
@@ -459,7 +472,7 @@ def supervise(directory: str) -> int:
         # Check GNU Make < 4.4 inside build confinement (with build's exact cwd/env/limits) so old
         # make falls back cleanly to `-j<granted>` instead of aborting on `--jobserver-auth=fifo:`.
         jobserver = _downgrade_old_make_fifo(argv, cwd, env, jobserver, granted=spec.get("granted"),
-                                             directory=directory, cancel_flag=pre_cancel)
+                                             directory=directory, cancel_flag=pre_cancel, jobserver=spec.get("jobserver"))
         if pre_cancel:
             code = 128 + pre_cancel[-1]
             return code

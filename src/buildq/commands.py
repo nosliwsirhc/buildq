@@ -488,7 +488,7 @@ def restart_safe(argv: list[str], scripts: "frozenset[str] | tuple" = ()) -> boo
 CHANGES_FOLDER = re.compile(r"-[A-Za-z0-9]*C.*|--c(h(d(i(r)?)?)?)?(=.*)?|--di(r(e(c(t(o(r(y)?)?)?)?)?)?)?(=.*)?"
                             r"|--(root|rootdir|prefix|cwd|project-dir|test-dir)(=.*)?|-working-directory(=.*)?")
 OUTPUT_OPTIONS = ("--target-dir", "--cache-location")  # where a tool writes, not what it reads: not checked
-OUTPUT_VARIABLES = ("CARGO_TARGET_DIR=",)
+OUTPUT_VARIABLES = ("CARGO_TARGET_DIR=", "CARGO_BUILD_TARGET_DIR=")
 # Variables that name tools, not source (where to find them, a compiler cache in front of rustc): a
 # check reads the tree it was run in whichever cargo or sccache runs it (#48). Only system and
 # installed-tool folders: a PATH into a sibling checkout may run a tool being built there. Any other wrapper
@@ -904,7 +904,7 @@ def sane_caller(raw) -> str | None:
 NON_CARGO_TOOLS = frozenset({
     "docker", "podman", "tsc", "vue-tsc", "eslint", "vite", "vitest", "jest", "playwright",
     "storybook", "dotnet", "gradle", "gradlew", "zig", "cmake", "ctest",
-    "gcc", "g++", "clang", "clang++", "cc", "c++", "pytest", "mypy", "pyright", "semgrep",
+    "gcc", "g++", "clang", "clang++", "cc", "c++", "pytest", "mypy", "pyright", "semgrep", "go", "ruff",
 })
 SECRET_ENV_NAME = re.compile(r"(?:key|token|secret|passw|pass|auth|cred)", re.I)
 
@@ -973,14 +973,10 @@ def workspace_of(cwd: str, env: dict, argv: list[str] | None = None) -> str:
         output = tools.apple_output(tool, args, eff_cwd)
         if output:
             return "apple:" + output
-    elif tool == "cargo":
-        target = tools._cargo_target_dir(args, eff_cwd, eff_env, require_explicit=True)
+    elif tool == "cargo" or (tool not in NON_CARGO_TOOLS and not _uses_pytest(tool, args)):
+        target = tools._cargo_target_dir(args if tool == "cargo" else [], eff_cwd, eff_env)
         if target:
             return "target:" + os.path.realpath(target)
-    elif tool not in NON_CARGO_TOOLS:
-        target = eff_env.get("CARGO_TARGET_DIR")
-        if target:
-            return "target:" + os.path.realpath(os.path.join(eff_cwd, target))
     top = git_toplevel(eff_cwd)
     if top in (None, "/", os.path.expanduser("~")):  # a dotfiles repo isn't a workspace
         top = eff_cwd
@@ -1005,16 +1001,18 @@ def within_home(path: str) -> str | None:
     return real if real.startswith(home + os.sep) else None
 
 
-def write_dirs_of(cwd: str, env: dict, argv: list[str]) -> list[str]:
+def write_dirs_of(cwd: str, env: dict, argv: list[str], *, target: str | None = None) -> list[str]:
     """Where a build fills the disk, for `buildq top`: its CARGO_TARGET_DIR, tool-specific build
     output folders (e.g. target/ beside Cargo.lock), and its TMPDIR, in the environment it runs with.
     Only folders inside the user's home count, and none inside another."""
     stripped, eff_cwd, eff_env = effective_context(argv, cwd, env)
     found = []
-    target = eff_env.get("CARGO_TARGET_DIR")
+    cargo = stripped and os.path.basename(stripped[0]) == "cargo"
+    if not cargo and not target:
+        target = eff_env.get("CARGO_TARGET_DIR") or eff_env.get("CARGO_BUILD_TARGET_DIR")
     if target:
         found.append(os.path.join(eff_cwd, target))
-    if stripped:
+    if stripped and not (cargo and target):
         found.extend(tools.write_dirs_for(os.path.basename(stripped[0]), stripped[1:], eff_cwd, eff_env))
     if eff_env.get("TMPDIR"):
         found.append(os.path.join(eff_cwd, eff_env["TMPDIR"]))
@@ -1025,23 +1023,33 @@ def write_dirs_of(cwd: str, env: dict, argv: list[str]) -> list[str]:
     return kept
 
 
-def disk_paths_of(cwd: str, env: dict, argv: list[str] | None = None) -> list[str]:
+def existing_parent(path: str) -> str:
+    while not os.path.exists(path) and os.path.dirname(path) != path:
+        path = os.path.dirname(path)
+    return path
+
+
+def disk_paths_of(cwd: str, env: dict, argv: list[str] | None = None, *,
+                  target: str | None = None) -> list[str]:
     """Where a build writes: its directory, its CARGO_TARGET_DIR and its TMPDIR, as far as they
     exist (or their nearest existing parent), each filesystem once."""
     if argv:
         stripped, eff_cwd, eff_env = effective_context(argv, cwd, env)
     else:
         stripped, eff_cwd, eff_env = [], cwd, env
-    output = None
-    if stripped and os.path.basename(stripped[0]) in tools.APPLE_TOOLS:
-        output = tools.apple_output(os.path.basename(stripped[0]), stripped[1:], eff_cwd)
+    output = target
+    tool = os.path.basename(stripped[0]) if stripped else ""
+    if tool in tools.APPLE_TOOLS:
+        output = tools.apple_output(tool, stripped[1:], eff_cwd)
+    elif target is None and tool == "cargo":
+        output = tools._cargo_target_dir(stripped[1:], eff_cwd, eff_env)
+    elif target is None:
+        output = eff_env.get("CARGO_TARGET_DIR") or eff_env.get("CARGO_BUILD_TARGET_DIR")
     paths, devices = [], set()
-    for raw in (eff_cwd, eff_env.get("CARGO_TARGET_DIR"), eff_env.get("TMPDIR"), output):
+    for raw in (eff_cwd, output, eff_env.get("TMPDIR")):
         if not raw:
             continue
-        path = os.path.abspath(os.path.join(eff_cwd, raw))
-        while not os.path.exists(path) and os.path.dirname(path) != path:
-            path = os.path.dirname(path)
+        path = existing_parent(os.path.abspath(os.path.join(eff_cwd, raw)))
         try:
             dev = os.stat(path).st_dev
         except OSError:

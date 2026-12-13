@@ -23,7 +23,12 @@ buildq daemon start|stop|restart|reload|status|logs  # manage the daemon (system
 buildq ping                                      # check that the daemon answers
 ```
 
-A ticket is a UUID; any unique prefix of four or more characters works in its place.
+Any unique prefix of four or more characters identifies a ticket.
+
+While following a build, `run` and `wait` warn once per attempt if workers stall on memory
+after crossing the soft limit. The warning uses the same threshold as `report` (30 seconds,
+or at least 5 seconds and 5% of run time). The build continues. A stopped attempt that is
+queued again keeps its ticket and its callers until the queue reports the final outcome.
 
 | Option (submit, run) | Effect |
 | -------------------- | ------ |
@@ -69,7 +74,8 @@ starts and as it ends; a build whose tree changed meanwhile says so, and matches
 
 A submission of the same command on the same source, from the same directory, in the same lane,
 environment (less variables that only differ between sessions, such as terminal and agent-session
-ids; secrets count, as a hash) and settings (timeout, cores, memory, umask, limits), whose
+ids, with secrets counted as a hash) and settings (timeout, cores, memory, umask, limits,
+workspace copies and restart permission), whose
 arguments name no path outside the tree:
 
 - joins the build if one is queued or running: it gets that ticket and follows it. A shared build
@@ -78,7 +84,8 @@ arguments name no path outside the tree:
   stops following while others wait, and `buildq cancel` asks for `--all` before stopping a build
   others wait for. A resent submission gets the same answer it got the first time. A
   joiner's `--notify` runs when it ends;
-- is answered by an earlier pass within `reuse_window` (2 hours) if the command is a check: cargo
+- reuses a verified pass within `reuse_window` (2 hours) only if it is the latest matching result.
+  A failed rerun supersedes an earlier pass. Automatic reuse covers cargo
   check, clippy, test or `nextest run`, dotnet test, `go vet`, `zig test` or `zig ast-check`, `gcc`/`g++`/
   `clang`/`clang++`/`cc`/`c++` with `-fsyntax-only`, `pytest`, `mypy`, `pyright`/`basedpyright`,
   `python -m unittest`/`pytest`/`mypy`/`pyright`, `uv run --no-sync <check>` (explicit `--no-sync`
