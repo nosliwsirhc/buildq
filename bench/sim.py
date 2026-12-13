@@ -1486,10 +1486,11 @@ PUBLIC_OPTIONS = frozenset("""--release --profile --lib --bins --tests --benches
     --test-model --test-action --script --script-new-process --add-notes --track --group --submit
     --extra-submit --submit-index --http-header --http1.0 --tomorrow-tag --overwrite --test-command
     -race -tags -exec -toolexec -vettool -fuzz -fuzztime -fuzzminimizetime -coverprofile -cpuprofile
-    -memprofile -blockprofile -mutexprofile -trace -outputdir -sdk -scheme -configuration -filelist""".split())
+    -memprofile -blockprofile -mutexprofile -trace -outputdir -sdk -scheme -configuration -filelist -parallel-testing-enabled""".split())
 COUNT_OPTIONS = frozenset({"-j", "--jobs", "-l", "--load-average", "--test-threads"})
 KNOWN_VALUES = {"--profile": frozenset({"dev", "release", "test", "bench"}),
                 "--target": frozenset({"all", "test", "check", "ALL_BUILD"}),
+                "-parallel-testing-enabled": frozenset({"YES", "NO"}),
                 "-sdk": frozenset("macosx iphoneos iphonesimulator appletvos appletvsimulator watchos "
                                   "watchsimulator xros xrsimulator".split()),
                 "--configuration": frozenset({"Debug", "Release"}),

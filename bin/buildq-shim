@@ -49,6 +49,8 @@ JS_SCRIPT_PREFIXES = ("build", "test", "typecheck", "type-check", "check", "lint
                       "build-storybook", "test-storybook", "ci")
 import re
 
+BUILDQ_BIN = os.environ.get("BUILDQ_BIN") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "buildq")
+
 # make targets that start something long-running (a dev server, containers) or just tidy up.
 MAKE_LIGHT_TARGET = re.compile(r"(^|[-_:.])(dev|watch|up|down|serve|server|start|run|stop|help|clean|shell|logs|"
                                r"format|fmt|open)($|[-_:.])")
@@ -171,10 +173,10 @@ def heavy(tool: str, args: list[str]) -> bool:
             return False
         # Use the same driver parser as the daemon. Other shims pay no package import cost.
         if "buildq" not in sys.modules:
-            # Let the adjacent launcher select the same source or installed release as the CLI.
+            # Let the configured launcher select the same source or installed release as the CLI.
             import runpy
             try:
-                runpy.run_path(os.path.join(os.path.dirname(os.path.realpath(__file__)), "buildq"))
+                runpy.run_path(BUILDQ_BIN)
             except (ImportError, OSError) as error:
                 print(f"buildq-shim: cannot load buildq ({error}). Check the installation.", file=sys.stderr)
                 raise SystemExit(1) from error
@@ -390,8 +392,7 @@ def main() -> int:
         print(f"buildq-shim: no {name} on PATH besides this shim", file=sys.stderr)
         return 127
     if not passed_through(name, args):
-        buildq = os.environ.get("BUILDQ_BIN") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "buildq")
-        queued = [sys.executable, buildq, "run", "--"]
+        queued = [sys.executable, BUILDQ_BIN, "run", "--"]
         build_first = build_then_run(name, args)
         if build_first is not None:
             # Build in the queue, then run the program here: it may read stdin, and it may run for

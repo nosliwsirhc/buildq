@@ -1600,7 +1600,7 @@ XCODE_INFO = {"-help", "-usage", "-version", "-license", "-checkFirstLaunchStatu
               "-importComponent", "-deleteComponent", "-enumerate-tests", "-dry-run", "-n"}
 XCODE_VALUES = {"-workspace", "-project", "-scheme", "-target", "-configuration", "-sdk", "-arch",
                 "-destination", "-derivedDataPath", "-resultBundlePath", "-archivePath", "-testPlan",
-                "-testProductsPath", "-xctestrun", "-toolchain", "-xcconfig", "-jobs", "-exportPath",
+                "-parallel-testing-enabled", "-testProductsPath", "-xctestrun", "-toolchain", "-xcconfig", "-jobs", "-exportPath",
                 "-clonedSourcePackagesDirPath", "-packageCachePath", "-authenticationKeyPath",
                 "-authenticationKeyID", "-authenticationKeyIssuerID"}
 
@@ -1673,6 +1673,10 @@ def _apple_words(tool: str, args: list[str], _labels: Collection[str]) -> list[s
         values = option_values(rest, {option} if driver == "xcodebuild" else {option, "-c"})
         if values:
             words.extend([option, values[-1].replace(" ", "-")])
+    if driver == "xcodebuild" and action in ("test", "test-without-building"):
+        modes = option_values(rest, {"-parallel-testing-enabled"})
+        if modes and modes[-1] in ("YES", "NO"):
+            words.extend(["-parallel-testing-enabled", modes[-1]])
     return words
 
 

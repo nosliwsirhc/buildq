@@ -283,8 +283,9 @@ def command_words(argv: list[str], labels: "frozenset[str] | tuple" = ()) -> lis
     sdk = ""
     tool = os.path.basename(t[0])
     if tool in tools.APPLE_TOOLS and tools.apple_action(tool, t[1:]):
-        for entry in option_values(t, {"-destination", "-sdk", "--sdk"}):
-            target = re.search(r"(?:^|/)platform=([^,]+)", entry)
+        _, offset, own = tools.apple_driver(tool, t[1:])
+        for entry in option_values(t[1:1 + offset] + own, {"-destination", "-sdk", "--sdk"}):
+            target = re.search(r"(?:^|[/,])platform=([^,]+)", entry)
             if target:
                 sdk = APPLE_SDKS.get(target[1], sdk)
             elif (family := re.sub(r"[0-9.]+$", "", entry)) in APPLE_SDKS.values():

@@ -1723,6 +1723,9 @@ class AppleBuilds(DaemonCase):
         self.assertEqual(commands.command_words(["swift", "build", "-c", "debug", "--configuration=release",
                          "-Xswiftc", "-cross-module-optimization"]), ["swift", "build", "--configuration", "release"])
         self.assertEqual(commands.command_words(["xcrun", "--sdk", "iphonesimulator", "simctl", "list"]), ["xcrun"])
+        self.assertEqual(commands.command_words(["swift", "build", "-Xswiftc", "--sdk=macosx"]), ["swift", "build"])
+        self.assertEqual(commands.command_words(["xcodebuild", "-destination", "arch=arm64,platform=macOS"]),
+                         ["xcodebuild", "build", "-sdk", "macosx"])
         self.assertTrue(tools.honors_grant_for("xcodebuild", ["test-without-building"]))
         for tail in (["--", "--parallel"], ["--", "--help"], ["--", "-j", "2"], ["-Xswiftc", "-j4"]):
             args = ["swift", "test"] + tail
