@@ -286,6 +286,8 @@ checks `--target-dir`, `CARGO_TARGET_DIR`, `--config`, `CARGO_BUILD_TARGET_DIR`,
 `build.target-dir` in Cargo config files before looking for the default `target` folder.
 It looks up config from the invoking directory. Cargo treats a path in a config file as
 relative to the parent of the folder containing that file, including with `--config FILE`.
+A workspace member shares its root's default output even before Cargo creates a lockfile.
+For a recognized `uv run cargo` command, the inner Cargo arguments select the output.
 Scripts can share the lock when given a target or run in a Rust checkout. Tools
 such as Go, Ruff and pytest ignore an inherited Cargo lock. The fallback is the git worktree.
 

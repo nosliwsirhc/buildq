@@ -228,26 +228,31 @@ def _cargo_global_env(granted: int, want: int, jobserver: str | None, test_threa
     return values
 
 
-def _cargo_config_target(cwd: str, env: dict, overrides: list[str]) -> str | None:
-    """Cargo discovers configuration from the invocation directory, even with --manifest-path."""
+def _cargo_toml(value: str, *, inline: bool = False) -> dict | None:
+    """Read an optional config or manifest without invoking Cargo in the daemon."""
     import tomllib
 
+    try:
+        if inline:
+            return tomllib.loads(value)
+        if not os.path.isfile(value):
+            return None
+        with open(value, "rb") as f:
+            return tomllib.loads(f.read(1024 * 1024).decode())
+    except (OSError, ValueError, RecursionError):
+        pass  # leave configuration diagnostics to Cargo
+    return {}
+
+
+def _cargo_config_target(cwd: str, env: dict, overrides: list[str]) -> str | None:
+    """Cargo discovers configuration from the invocation directory, even with --manifest-path."""
     def target_from(value: str, *, inline: bool = False) -> str | None:
-        try:
-            if inline:
-                data = tomllib.loads(value)
-            else:
-                if not os.path.isfile(value):
-                    return None
-                with open(value, "rb") as f:
-                    data = tomllib.loads(f.read(1024 * 1024).decode())
-            target = data.get("build", {}).get("target-dir")
-            if isinstance(target, str) and target and "\0" not in target:
-                # Rust Path::parent ignores "." but preserves ".." components.
-                base = cwd if inline else PurePath(value).parent.parent
-                return os.path.join(base, target)
-        except (OSError, ValueError, AttributeError, RecursionError):
-            pass  # leave configuration diagnostics to Cargo
+        build = (_cargo_toml(value, inline=inline) or {}).get("build")
+        target = build.get("target-dir") if isinstance(build, dict) else None
+        if isinstance(target, str) and target and "\0" not in target:
+            # Rust Path::parent ignores "." but preserves ".." components.
+            base = cwd if inline else PurePath(value).parent.parent
+            return os.path.join(base, target)
         return None
 
     # Cargo reads its dedicated variable before resolving the build.target-dir setting.
@@ -292,11 +297,33 @@ def _cargo_target_dir(args: list[str], cwd: str, env: dict) -> str | None:
     d = start
     root = None
     while True:
-        if os.path.exists(os.path.join(d, "Cargo.lock")):
+        locked = os.path.isfile(os.path.join(d, "Cargo.lock"))
+        if locked and root is None:
             root = d
             break
-        if os.path.exists(os.path.join(d, "Cargo.toml")):
-            root = root or d
+        data = _cargo_toml(os.path.join(d, "Cargo.toml"))
+        if data is not None:
+            if root is None:
+                root = d
+                package = data.get("package")
+                pointer = package.get("workspace") if isinstance(package, dict) else None
+                if isinstance(pointer, str) and pointer and "\0" not in pointer:
+                    root = os.path.abspath(os.path.join(d, pointer))
+                    break
+            # Members share the closest workspace's output even before the first
+            # Cargo.lock is written. An excluded package keeps its own output.
+            workspace = data.get("workspace")
+            if isinstance(workspace, dict):
+                excluded = workspace.get("exclude")
+                if not isinstance(excluded, list) or not any(
+                    isinstance(p, str) and PurePath(root).is_relative_to(os.path.abspath(os.path.join(d, p)))
+                    for p in excluded
+                ):
+                    root = d
+                break
+        elif locked:
+            root = d
+            break
         parent = os.path.dirname(d)
         if parent == d:
             break

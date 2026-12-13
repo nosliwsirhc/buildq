@@ -567,11 +567,12 @@ class Daemon(GitHubMixin, SchedulerMixin):
             common.log(f"{x.id} is already {x.state} for the same command on the same source; a new submission joins it")
             return x
         # A queued cancellation or preparation failure never ran. Once launched,
-        # any newer unsuccessful attempt supersedes a pass, including a timeout.
+        # a newer failed attempt supersedes a pass even if the older job finishes last.
         last = max((x for x in same if x.state in FINISHED and x.ended
                     and (x.ran_in is not None or x.exit is not None)
                     and (x.slots == t.slots or reuse is True or x.state != "succeeded")),
-                   key=lambda x: (x.ended, x.submitted, x.state != "succeeded"), default=None)
+                   key=lambda x: (x.started if x.started is not None else x.submitted,
+                                  x.submitted, x.state != "succeeded"), default=None)
         if (last is None or last.state != "succeeded" or not last.source_verified
                 or now - last.ended > self.cfg.reuse_window):
             return None

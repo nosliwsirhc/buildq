@@ -84,6 +84,7 @@ workspace copies and restart permission), whose arguments name no path outside t
   others wait for. A resent submission gets the same answer it got the first time. A
   joiner's `--notify` runs when it ends;
 - reuses a verified pass within `reuse_window` (2 hours) only if it is the latest matching result.
+  The start time determines which run is newer, even when runs finish out of order.
   A newer run that fails, times out, is cancelled or is lost supersedes an earlier pass.
   Requests cancelled in the queue or rejected before launch leave that pass intact.
   Automatic reuse covers cargo

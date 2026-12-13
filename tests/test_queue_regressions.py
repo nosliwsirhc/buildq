@@ -31,6 +31,29 @@ class Verdicts(DaemonCase):
         self.now += 40
         self.assertIs(self.submit(args, cwd=cwd, source=SOURCE), retry)
 
+    def test_overlapping_runs_use_launch_order_for_reuse(self):
+        for newer_exit in (1, 0):
+            with self.subTest(newer_exit=newer_exit):
+                opts = dict(argv=("cargo", "test"), cwd=self.workdir(), slots=2, source=SOURCE)
+                older = self.submit(**opts)
+                self.now += 1
+                newer = self.submit(again=True, **opts)
+                self.assertEqual(self.states(older, newer), ["running", "running"])
+                self.assertLess(older.started, newer.started)
+                self.finish(newer, newer_exit, after=5)
+                self.finish(older, 1 - newer_exit, after=10)
+                self.settle()
+                self.now += 20
+                self.assertLess(newer.ended, older.ended)
+                result = self.submit(**opts)
+                if newer_exit:
+                    self.assertEqual(result.state, "running")
+                    self.finish(result)
+                    self.settle()
+                    self.now += 40
+                else:
+                    self.assertIs(result, newer)
+
     def test_a_rerun_that_never_started_does_not_discard_a_pass(self):
         opts = dict(cwd=self.workdir(), source=SOURCE, reuse=True)
         first = self.submit(**opts)
@@ -156,6 +179,52 @@ class Outputs(DaemonCase):
         other = self.submit(("cargo", "build", "--target-dir=other"), cwd=cwd)
         self.assertEqual(self.states(plain, explicit, alias, other), ["running", "queued", "queued", "running"])
         self.assertEqual((explicit.reason_cat, alias.reason_cat), ("workspace", "workspace"))
+
+    @mock.patch.object(tools, "_cargo_config_target", return_value=None)
+    def test_workspace_members_share_output_before_the_first_lockfile(self, _config):
+        root = Path(self.workdir())
+        outside = Path(self.workdir())
+        relative = os.path.relpath(outside, root)
+        (root / "Cargo.toml").write_text(f'[workspace]\nmembers=["member", "{relative}"]\nexclude=["excluded"]\n')
+        for name in ("member", "excluded", "child"):
+            (root / name).mkdir()
+            (root / name / "Cargo.toml").write_text(f'[package]\nname="{name}"\n')
+        (root / "child/Cargo.toml").write_text("[workspace]\n")
+        (root / "target/debug").mkdir(parents=True)
+        base = self.submit(cwd=str(root))
+        member = self.submit(cwd=str(root / "member"))
+        self.assertEqual(base.workspace, "target:" + str(root.resolve() / "target"))
+        self.assertEqual(member.workspace, base.workspace)
+        self.assertEqual(member.reason_cat, "workspace")
+        self.assertFalse(member.cold)
+        explicit = self.submit(("cargo", "build", "--target-dir", "local"), cwd=str(root / "member"))
+        self.assertEqual(explicit.workspace, "target:" + str(root.resolve() / "member/local"))
+        pointer = os.path.relpath(root, outside)
+        (outside / "Cargo.toml").write_text(f'[package]\nworkspace="{pointer}"\n')
+        self.assertEqual(commands.workspace_of(str(outside), {}, ["cargo", "build"]), base.workspace)
+        (root / "Cargo.lock").touch()
+        for name in ("excluded", "child"):
+            direct = ["cargo", "build", "--manifest-path", name + "/Cargo.toml"]
+            wrapped = ["uv", "run", "--no-sync", "--", *direct]
+            expected = str(root.resolve() / name / "target")
+            with self.subTest(name=name), mock.patch.dict(os.environ, {"HOME": self.tmp.name}):
+                self.assertEqual(commands.workspace_of(str(root), {}, direct), "target:" + expected)
+                self.assertEqual(commands.workspace_of(str(root), {}, wrapped), "target:" + expected)
+                self.assertIn(expected, commands.write_dirs_of(str(root), {}, wrapped))
+                self.assertTrue(commands.is_cold(wrapped, str(root), {}))
+                (root / name / "target/debug").mkdir(parents=True)
+                self.assertFalse(commands.is_cold(wrapped, str(root), {}))
+
+    def test_uv_uses_only_the_arguments_of_a_known_cargo_executable(self):
+        cwd = self.workdir()
+        env = {"CARGO_TARGET_DIR": "outer"}
+        inner = ["cargo", "build", "--target-dir", "inner"]
+        for prefix, folder in ((["uv", "run", "--no-sync"], "inner"),
+                               (["uv", "run", "-m"], "outer"),
+                               (["uv", "run", "--unknown"], "outer")):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(commands.workspace_of(cwd, env, prefix + inner),
+                                 "target:" + str(Path(cwd).resolve() / folder))
 
     def test_defaults_and_config_resolve_relative_paths_before_planning(self):
         target = Path(self.tmp.name, "shared")

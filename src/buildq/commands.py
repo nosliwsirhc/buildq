@@ -728,18 +728,22 @@ def _uses_tool(tool: str, args: list[str], names: frozenset[str]) -> bool:
     return False
 
 
+def _uv_run_command(args: list[str]) -> list[str] | None:
+    """Only unwrap an unambiguous executable, never a Python module or nested uv."""
+    parsed = tools._uv_parse_strict(args)
+    if parsed:
+        sub, inner, is_module, _ = parsed
+        if sub == "run" and not is_module and os.path.basename(inner[0]) != "uv":
+            return inner
+    return None
+
+
 def _uses_direct_cc(tool: str, args: list[str]) -> bool:
     spec = tools.lookup(tool)
     if (spec and "gcc" in spec.names) or (tool == "zig" and args[:1] in (["cc"], ["c++"])):
         return True
-    if tool == "uv":
-        parsed = tools._uv_parse_strict(args)
-        if parsed and parsed[0] == "run":
-            _, inner, is_module, _ = parsed
-            if not is_module:
-                inner_tool = os.path.basename(inner[0])
-                if inner_tool != "uv":
-                    return _uses_direct_cc(inner_tool, inner[1:])
+    if tool == "uv" and (inner := _uv_run_command(args)):
+        return _uses_direct_cc(os.path.basename(inner[0]), inner[1:])
     return False
 
 
@@ -966,6 +970,8 @@ def status_context(argv: list[str], cwd: str, repo: str | None = None, name: str
 
 def _cargo_output(tool: str, args: list[str], cwd: str, env: dict) -> str | None:
     """Resolve output for Cargo and scripts that may invoke it in a Rust checkout."""
+    if tool == "uv" and (inner := _uv_run_command(args)):
+        tool, args = os.path.basename(inner[0]), inner[1:]
     if tool in ("npx", "pnpx", "bunx", "pnpm"):
         tool, args = sure_tool_and_args([tool, *args])
     if tool == "cargo":
@@ -1088,6 +1094,8 @@ def is_cold(argv: list[str], cwd: str, env: dict) -> bool:
     stripped, eff_cwd, eff_env = effective_context(argv, cwd, env)
     if not stripped:
         return False
+    if os.path.basename(stripped[0]) == "uv" and (inner := _uv_run_command(stripped[1:])):
+        stripped = inner
     return tools.is_cold_for(os.path.basename(stripped[0]), stripped[1:], eff_cwd, eff_env)
 
 
