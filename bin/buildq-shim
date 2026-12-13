@@ -165,11 +165,19 @@ def never_builds(tool: str, args: list[str]) -> bool:
 
 def heavy(tool: str, args: list[str]) -> bool:
     if tool in ("xcodebuild", "swift", "swiftc", "xcrun"):
+        # Common SDK lookups and version checks don't need the CLI or a daemon.
+        if (tool == "xcrun" and not {"swift", "swiftc", "xcodebuild"}.intersection(args)
+                or args[:1] in (["--version"], ["-version"], ["--find"], ["-find"], ["-f"])):
+            return False
         # Use the same driver parser as the daemon. Other shims pay no package import cost.
         if "buildq" not in sys.modules:
             # Let the adjacent launcher select the same source or installed release as the CLI.
             import runpy
-            runpy.run_path(os.path.join(os.path.dirname(os.path.realpath(__file__)), "buildq"))
+            try:
+                runpy.run_path(os.path.join(os.path.dirname(os.path.realpath(__file__)), "buildq"))
+            except (ImportError, OSError) as error:
+                print(f"buildq-shim: cannot load buildq ({error}). Check the installation.", file=sys.stderr)
+                raise SystemExit(1) from error
         from buildq import tools
         return tools.apple_action(tool, args) is not None
     if tool == "ctest":

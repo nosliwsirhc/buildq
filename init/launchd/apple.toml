@@ -56,6 +56,7 @@ release_after_peak = false
 # its own destination and result directory. Never use for writers.
 [lanes.simulator]
 exclusive = false
+min_cores = 2
 cores = 3
 max_cores = 3
 mem = "5G"

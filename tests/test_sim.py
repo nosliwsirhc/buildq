@@ -443,6 +443,11 @@ class Export(SimCase):
                     ["go", "test", "-race", "-tags", "b,a", "-p", "4", "./cmd/secret"],
                     ["go", "vet", "./..."],
                     ["go", "generate", "./..."],
+                    ["xcodebuild", "-scheme", "test", "-destination", "platform=iOS Simulator,id=secret", "build"],
+                    ["xcrun", "--sdk", "macosx", "xcodebuild", "archive", "-scheme", "Secret Name"],
+                    ["xcodebuild", "test-without-building", "-testProductsPath", "secret.xctestproducts"],
+                    ["swift", "test", "-c", "release"],
+                    ["swiftc", "Secret.swift"],
                     ["go", "run", "./cmd/secret"]):
             key_words = bq_commands.command_words(raw)
             exported = " ".join(key_words).split()  # as metrics.db stores and sim.export_builds splits it

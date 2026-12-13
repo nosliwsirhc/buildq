@@ -263,6 +263,13 @@ def repo_name(cwd: str) -> str:
         return os.path.basename(top)
 
 
+APPLE_SDKS = {
+    "macOS": "macosx", "iOS": "iphoneos", "iOS Simulator": "iphonesimulator",
+    "tvOS": "appletvos", "tvOS Simulator": "appletvsimulator", "watchOS": "watchos",
+    "watchOS Simulator": "watchsimulator", "visionOS": "xros", "visionOS Simulator": "xrsimulator",
+}
+
+
 def command_words(argv: list[str], labels: "frozenset[str] | tuple" = ()) -> list[str]:
     t = strip_wrappers(argv)
     if not t:
@@ -272,18 +279,18 @@ def command_words(argv: list[str], labels: "frozenset[str] | tuple" = ()) -> lis
         t = t[: t.index("--")]
     if not t:
         return ["?"]
-    # Destination IDs and names vary per run and may be private. Retain only a known SDK family.
-    platform = ""
-    if os.path.basename(t[0]) in tools.APPLE_TOOLS and tools.apple_action(os.path.basename(t[0]), t[1:]):
+    # Only a known SDK reaches the key. Device names and IDs stay private.
+    sdk = ""
+    tool = os.path.basename(t[0])
+    if tool in tools.APPLE_TOOLS and tools.apple_action(tool, t[1:]):
         for entry in option_values(t, {"-destination", "-sdk", "--sdk"}):
-            match = re.search(r"(?:^|/)platform=(macOS|(?:iOS|tvOS|watchOS|visionOS)(?: Simulator)?)(?:,|$)", entry)
-            if match:
-                platform = match[1].replace(" ", "-")
-            elif re.fullmatch(r"(macosx|iphoneos|iphonesimulator|appletvos|appletvsimulator|watchos|watchsimulator|xros|xrsimulator)[0-9.]*", entry):
-                platform = re.sub(r"[0-9.]+$", "", entry)
+            target = re.search(r"(?:^|/)platform=([^,]+)", entry)
+            if target:
+                sdk = APPLE_SDKS.get(target[1], sdk)
+            elif (family := re.sub(r"[0-9.]+$", "", entry)) in APPLE_SDKS.values():
+                sdk = family
     # Nothing that could hold a credential reaches a key, not even through basename().
     t = [t[0]] + tools.redact_args(t[1:])
-    tool = os.path.basename(t[0])
     rest = t[1:]
     matched = tools.words_for(tool, rest, labels)
     if matched is not None:
@@ -324,8 +331,8 @@ def command_words(argv: list[str], labels: "frozenset[str] | tuple" = ()) -> lis
             words += module + [os.path.basename(p) for p in pos[:1]]
     else:
         words = [tool] + [os.path.basename(p) for p in positionals(rest)[:2]]
-    if platform:
-        words.append(platform)
+    if sdk:
+        words.extend(["-sdk", sdk])
     # Keys are logged and kept; nothing that could be a secret goes into one.
     return [w if all(SAFE_WORD.match(part) and not TOKEN_LIKE.match(part) for part in w.split(" ")) else "…"
             for w in words]

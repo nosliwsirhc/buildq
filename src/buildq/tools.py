@@ -1592,7 +1592,7 @@ APPLE_TOOLS = ("xcodebuild", "swift", "swiftc", "xcrun")
 XCODE_ACTIONS = {"build", "build-for-testing", "test", "test-without-building", "archive",
                  "analyze", "docbuild", "install", "installhdrs", "installsrc", "clean"}
 XCODE_INFO = {"-help", "-usage", "-version", "-license", "-checkFirstLaunchStatus", "-runFirstLaunch",
-              "-create-xcframework", "-find-library", "-find-executable",
+              "-create-xcframework", "-find", "-find-library", "-find-executable",
               "-list", "-showsdks", "-showdestinations", "-showTestPlans", "-showBuildSettings",
               "-showBuildSettingsForIndex", "-showComponent", "-exportArchive", "-exportNotarizedApp",
               "-exportLocalizations", "-importLocalizations", "-resolvePackageDependencies",
@@ -1661,14 +1661,16 @@ def _apple_words(tool: str, args: list[str], _labels: Collection[str]) -> list[s
     action = apple_action(tool, args)
     if not action:
         return [tool]
-    words = [driver, action]
+    # A replay reads the history words back as argv. Keep option names so a scheme
+    # called "test" stays a scheme, and never store compiler source paths.
     if driver == "swiftc":
-        return words
-    fields = ({"-scheme"}, {"-configuration"}) if driver == "xcodebuild" else ({"--configuration", "-c"},)
-    for field in fields:
-        values = option_values(rest, field)
+        return ["swiftc", "-filelist", "inputs"]
+    words = [driver, action]
+    fields = ("-scheme", "-configuration") if driver == "xcodebuild" else ("--configuration",)
+    for option in fields:
+        values = option_values(rest, {option} if driver == "xcodebuild" else {option, "-c"})
         if values:
-            words.append(values[-1])
+            words.extend([option, values[-1].replace(" ", "-")])
     return words
 
 

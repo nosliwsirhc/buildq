@@ -1694,12 +1694,13 @@ class AppleBuilds(DaemonCase):
         t = self.submit(args)
         self.assertEqual(t.exec_argv, args[:4] + ["-jobs", str(t.granted)] + args[4:])
         self.assertEqual(commands.command_words(args),
-                         ["xcodebuild", "build-for-testing", "test", "Debug", "iphonesimulator"])
+                         ["xcodebuild", "build-for-testing", "-scheme", "test", "-configuration", "Debug",
+                          "-sdk", "iphonesimulator"])
         self.assertFalse(t.elastic)
         self.assertIsNone(t.jobserver)
         self.assertEqual(commands.command_words(["xcodebuild", "-scheme", "test", "-destination",
                                                 "platform=iOS Simulator,id=private"]),
-                         ["xcodebuild", "build", "test", "iOS-Simulator"])
+                         ["xcodebuild", "build", "-scheme", "test", "-sdk", "iphonesimulator"])
 
     def test_shared_outputs_serialize_across_checkouts(self):
         left, right = self.workdir(), self.workdir()
@@ -1720,7 +1721,7 @@ class AppleBuilds(DaemonCase):
 
     def test_apple_driver_flags_belong_to_the_driver(self):
         self.assertEqual(commands.command_words(["swift", "build", "-c", "debug", "--configuration=release",
-                         "-Xswiftc", "-cross-module-optimization"]), ["swift", "build", "release"])
+                         "-Xswiftc", "-cross-module-optimization"]), ["swift", "build", "--configuration", "release"])
         self.assertEqual(commands.command_words(["xcrun", "--sdk", "iphonesimulator", "simctl", "list"]), ["xcrun"])
         self.assertTrue(tools.honors_grant_for("xcodebuild", ["test-without-building"]))
         for tail in (["--", "--parallel"], ["--", "--help"], ["--", "-j", "2"], ["-Xswiftc", "-j4"]):
