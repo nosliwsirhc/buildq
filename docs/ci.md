@@ -103,17 +103,20 @@ hypothetical decision. All work stays local. It never changes runner labels, sen
 data, cancels a job or changes scheduling. No Blacksmith account or token is needed.
 
 - The trial turns on after at least two builds have been waiting for CPU or memory
-  for three continuous minutes. A disk or workspace wait, a paused queue, or a busy
-  machine with no backlog doesn't qualify.
+  for three continuous minutes. This includes CPU or memory reserved for earlier
+  builds and a job limit that coincides with a shortage. A job limit alone, disk or
+  workspace wait, paused queue or busy machine with no backlog doesn't qualify.
 - It prints `would use Blacksmith` at most once every five minutes across the daemon.
-  A dip below two requires a fresh three minutes of pressure. Other probes print
+  While on, it still requires two such waits at the time of the probe. Other probes print
   `local` or `local (cooldown)`.
 - Five minutes with no CPU or memory waits turns the trial off. It stays off for at
-  least five minutes. A sampling gap over five seconds clears pressure history.
+  least five minutes. A sampling gap over five seconds clears pressure history
+  and turns an active trial off for the same five-minute minimum.
   A daemon restart starts fresh. If the daemon is unreachable or too old, the command
   exits 75. Keep the original local runner in every case.
 
-Each switch and probe goes to the daemon log. See the mode and last probe in
-`buildq top` or `buildq status --json` under `overflow_trial` once active or probed.
+Each switch and probe goes to the daemon log with the numeric Actions run ID when
+available. See the mode in `buildq top` and the last probe on wide screens, or both
+under `overflow_trial` in `buildq status --json` once active or probed.
 Reading either view never consumes a simulated offer. The queue sees only builds
 already submitted here. It cannot count jobs still waiting for a runner at GitHub.

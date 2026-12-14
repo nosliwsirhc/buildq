@@ -1630,6 +1630,7 @@ class CIFirst(DaemonCase):
         self.assertEqual((same.state, same.reason),
                          ("queued", "the room it needs is held for a CI job's build, which goes first"))
         self.assertEqual(same.row(self.now)["behind"], 1)  # the CI job's hold binds its own priority (#62)
+        self.assertEqual(self.daemon.capacity_waits(), 2)  # CI waits for memory, same waits for its reservation
 
     def test_a_ci_build_that_has_waited_its_turn_holds_room_from_every_lane(self):
         self.daemon.cfg.ci_first = True

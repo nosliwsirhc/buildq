@@ -867,6 +867,10 @@ class SchedulerMixin:
                 # is never kept waiting for a turn by slow ones; past those it shares the rest.
                 # A count limit alone never authorizes stopping another build.
                 lack = t.est_mem - (free_mem - hm)
+                # Only for the overflow trial. Leave the admission reason and short_by
+                # untouched: a job limit must never trigger CI preemption.
+                t.limit_short = lack > 0 or (count > 0 and lane.waits_for_cpu and (
+                    m.psi_cpu > cfg.cpu_psi_block or t.need > free_cpu + shrinkable - hc))
                 detail = f", also short of {common.fmt_size(lack)} of memory" if lack > 0 else ""
                 reason = ("max-jobs", f"{count} build{'s are' if count != 1 else ' is'} running, the most "
                                       f"allowed (max_jobs = {cfg.max_jobs}){detail}")

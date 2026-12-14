@@ -191,6 +191,7 @@ class Ticket:
         self.ci_stops = 0  # of those, the times it was stopped to make room for a CI job's build
         self.yields_to: str | None = None  # the CI job's build it was last stopped for: it doesn't go before it
         self.yield_until: float | None = None  # ...for at most this long
+        self.limit_short = False  # max-jobs also lacks CPU or memory (observation only)
         self.short_hm = 0.0  # (not kept) the room held ahead of it then, which it couldn't use
         self.short_agents = 0.0  # (not kept) of that, the room held for agents' builds (not CI jobs')
         self.short_by = 0.0  # (not kept) the memory it lacked when the queue was last looked at

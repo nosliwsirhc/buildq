@@ -7,7 +7,7 @@ from unittest import mock
 
 if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from helpers import DaemonCase
+from helpers import DaemonCase, GIB
 from buildq import client, common
 from buildq.overflow import OverflowTrial
 
@@ -24,6 +24,7 @@ class OverflowTests(unittest.TestCase):
         with mock.patch.object(common, "log") as log:
             self.sample(0, 179, 2)
             self.assertEqual(self.trial.probe(179, 2), "local")
+            self.trial.observe(180, 2)
             self.assertEqual(self.trial.probe(180, 2), "would use Blacksmith")
             self.assertEqual(self.trial.probe(180, 2), "local (cooldown)")
             self.sample(181, 479, 4)
@@ -31,13 +32,19 @@ class OverflowTests(unittest.TestCase):
             self.assertEqual(self.trial.probe(480, 4), "would use Blacksmith")
             self.assertEqual(sum("dry run on" in c.args[0] for c in log.call_args_list), 1)
 
-    def test_a_dip_requires_fresh_pressure_even_while_active(self):
+    def test_a_dip_blocks_an_offer_without_disarming_the_trial(self):
         self.sample(0, 200, 2)
         self.assertEqual(self.trial.probe(200, 1), "local")
-        self.sample(201, 380, 2)
         self.assertTrue(self.trial.active)
-        self.assertEqual(self.trial.probe(380, 2), "local")
-        self.assertEqual(self.trial.probe(381, 2), "would use Blacksmith")
+        self.assertEqual(self.trial.probe(201, 2), "would use Blacksmith")
+
+    def test_only_a_numeric_actions_run_id_reaches_the_log(self):
+        with mock.patch.object(common, "log") as log:
+            self.trial.probe(0, 0, "12345")
+            self.assertIn("Actions run 12345", log.call_args.args[0])
+            self.trial.probe(1, 0, "12345\ninvalid")
+            self.assertIn("manual", log.call_args.args[0])
+            self.assertNotIn("invalid", log.call_args.args[0])
 
     def test_clear_at_zero_hold_local_then_rearm(self):
         self.sample(0, 200, 2)
@@ -48,20 +55,48 @@ class OverflowTests(unittest.TestCase):
         self.assertFalse(self.trial.active)
         self.sample(901, 1199, 2)
         self.assertEqual(self.trial.probe(1199, 2), "local")
+        self.trial.observe(1200, 2)
         self.assertEqual(self.trial.probe(1200, 2), "would use Blacksmith")
 
     def test_stale_observation_cannot_recommend_overflow(self):
         self.sample(0, 181, 2)
-        self.assertEqual(self.trial.probe(200, 2), "local")
+        for second in range(181, 187):
+            self.assertEqual(self.trial.probe(second, 0), "local")
+        self.assertEqual(self.trial.sampled, 180)
+        self.assertEqual(self.trial.probe(187, 2), "local")
         self.assertFalse(self.trial.active)
 
     def test_old_or_missing_daemon(self):
-        for reply in (None, {"type": "error", "error": "unexpected op"}):
+        for reply in (None, {"type": "error", "error": "unexpected op"}, {"type": "overflow_trial"}):
             with mock.patch.object(client, "request", return_value=reply), mock.patch.object(client, "note"):
                 self.assertEqual(client.main(["overflow", "--dry-run"]), 75)
 
 
 class CapacityTests(DaemonCase):
+    def test_expired_probe_cannot_consume_an_offer(self):
+        conn = mock.Mock()
+        self.daemon.handle_message({"op": "overflow_trial", "deadline": 0}, conn, self.now)
+        self.assertEqual(conn.send.call_args.args[0]["type"], "error")
+        self.assertIsNone(self.daemon.overflow.last)
+
+    def test_max_jobs_counts_only_with_a_resource_shortage(self):
+        self.daemon.cfg.max_jobs = 1
+        self.submit(cores=1)
+        t = self.submit(cores=1)
+        self.assertEqual(t.reason_cat, "max-jobs")
+        self.assertEqual(self.daemon.capacity_waits(), 0)
+        self.machine.busy = self.machine.ncpu
+        self.daemon.schedule(self.now + 1)
+        self.assertEqual(self.daemon.capacity_waits(), 1)
+        self.machine.busy = 0
+        self.machine.mem_available = 15 * GIB
+        self.daemon.schedule(self.now + 2)
+        self.assertEqual((t.reason_cat, t.short_by), ("max-jobs", 0))
+        self.assertEqual(self.daemon.capacity_waits(), 1)
+        self.machine.mem_available = 100 * GIB
+        self.daemon.schedule(self.now + 3)
+        self.assertEqual(self.daemon.capacity_waits(), 0)
+
     def test_only_queued_cpu_and_memory_waits_count(self):
         running, t = self.submit(), self.submit()
         running.reason_cat = "memory"
@@ -73,5 +108,8 @@ class CapacityTests(DaemonCase):
             t.reason_cat = reason
             self.assertEqual(self.daemon.capacity_waits(), 0, reason)
         t.reason_cat = "memory"
+        t.reason_cat = "held"
+        for t.held_for in ("memory", "cores"):
+            self.assertEqual(self.daemon.capacity_waits(), 1)
         self.daemon.paused = {"reason": "maintenance"}
         self.assertEqual(self.daemon.capacity_waits(), 0)

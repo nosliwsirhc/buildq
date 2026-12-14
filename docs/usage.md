@@ -8,6 +8,7 @@ The commands, what each option does, and how buildq treats the same build submit
 buildq submit [OPTIONS] [--] COMMAND [ARGS...]   # queue a build; prints its ticket
 buildq run    [OPTIONS] [--] COMMAND [ARGS...]   # queue it, stream its output, exit with its code
 buildq status [TICKET...] [--json]               # a ticket in detail, or the queue and the machine
+buildq overflow --dry-run                       # simulate one CI job placement and stay local
 buildq list   [--all] [--json]                   # every ticket: queued, running, recently finished
 buildq wait   TICKET [--timeout DURATION]        # block until it finishes; exit with its code
 buildq logs   TICKET [--follow] [--tail N]       # its output
@@ -55,6 +56,9 @@ works; `buildq logs` shows both together.
 if it timed out), and 125 if it ended without one (cancelled before it ran, or lost). The client
 itself exits 2 for a refused request, 75 when the daemon can't be reached (`submit`, or
 `BUILDQ_FALLBACK=fail`), and 124 when `wait --timeout` runs out while the build goes on.
+
+[The overflow trial](ci.md#simulate-overflow-for-a-new-ci-job) exits 75 if the daemon is
+unreachable or too old to simulate a decision.
 
 ## The same source, the same build
 

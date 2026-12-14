@@ -1350,7 +1350,9 @@ class Daemon(GitHubMixin, SchedulerMixin):
         if self.paused is not None or self.stopping:
             return 0
         return sum(1 for t in self.tickets.values() if t.state == "queued"
-                   and WAIT_COLUMN.get(t.reason_cat) in ("wait_cpu", "wait_memory"))
+                   and (WAIT_COLUMN.get(t.reason_cat) in ("wait_cpu", "wait_memory")
+                        or (t.reason_cat == "held" and t.held_for in ("memory", "cores"))
+                        or (t.reason_cat == "max-jobs" and t.limit_short)))
 
     def observe_metrics(self, now: float) -> None:
         """This tick's numbers, added to the minute the analytics file will get."""
@@ -1928,7 +1930,11 @@ class Daemon(GitHubMixin, SchedulerMixin):
             self.resume(now)
             conn.send({"type": "paused", "paused": None})
         elif op == "overflow_trial":
-            decision = self.overflow.probe(time.monotonic(), self.capacity_waits())
+            deadline, current = msg.get("deadline"), time.monotonic()
+            if not isinstance(deadline, (int, float)) or not current < deadline:
+                conn.send({"type": "error", "error": "expired overflow trial request"})
+                return
+            decision = self.overflow.probe(current, self.capacity_waits(), msg.get("run"))
             conn.send({"type": "overflow_trial", "decision": decision})
         elif op == "retry_statuses":
             repo = msg.get("repo")

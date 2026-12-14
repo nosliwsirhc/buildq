@@ -125,6 +125,9 @@ class Top(unittest.TestCase):
         snap["overview"]["overflow_trial"] = {"active": False, "last": "would use Blacksmith"}
         lines, _ = self.draw(snap)
         self.assertIn("Overflow trial off  last: would use Blacksmith", lines[0][0])
+        lines, _ = self.draw(snap, width=80)
+        self.assertIn("20.0 of 32 busy", lines[0][0])
+        self.assertIn("Trial off", lines[-1][0])
 
     def test_the_screen(self):
         lines, order = self.draw(self.snap(), detail=True, selected="a" * 36)

@@ -1399,8 +1399,11 @@ def cmd_list(args) -> int:
 
 
 def cmd_overflow(args) -> int:
-    reply = request({"op": "overflow_trial"}, timeout=2, connect_timeout=1)
-    if not reply or reply.get("type") != "overflow_trial":
+    # One local clock. Give the daemon a shorter deadline than the reply timeout so
+    # an old request buffered behind a stalled tick cannot use up the next offer.
+    reply = request({"op": "overflow_trial", "run": os.environ.get("GITHUB_RUN_ID"),
+                     "deadline": time.monotonic() + 3}, timeout=3.5, connect_timeout=1)
+    if not isinstance(reply, dict) or reply.get("type") != "overflow_trial" or not isinstance(reply.get("decision"), str):
         note("overflow dry run unavailable; staying local")
         return 75
     print(reply["decision"])

@@ -17,12 +17,15 @@ class OverflowTrial:
         self.local_until = self.next_offer = 0.0
         self.last = None
 
-    def observe(self, now: float, waiting: int) -> None:
+    def _expire(self, now: float) -> None:
         # The daemon samples once a second. Don't count a stalled ticker as sustained load.
         if self.sampled is not None and now - self.sampled > 5:
             self.busy_since = self.empty_since = None
             if self.active:
                 self._switch(now, False, "sample gap")
+
+    def observe(self, now: float, waiting: int) -> None:
+        self._expire(now)
         self.sampled = now
         if waiting < 2:
             self.busy_since = None
@@ -46,10 +49,10 @@ class OverflowTrial:
             self.local_until = now + 300
         common.log(f"overflow dry run {'on' if active else 'off'} ({reason})")
 
-    def probe(self, now: float, waiting: int) -> str:
+    def probe(self, now: float, waiting: int, run=None) -> str:
         # Recheck the live queue even between ticks. A single wait never justifies a rental.
-        self.observe(now, waiting)
-        if not self.active or self.busy_since is None or now - self.busy_since < 180:
+        self._expire(now)  # only a scheduler tick can refresh the sample
+        if not self.active or waiting < 2:
             decision = "local"
         elif now < self.next_offer:
             decision = "local (cooldown)"
@@ -57,5 +60,7 @@ class OverflowTrial:
             self.next_offer = now + 300
             decision = "would use Blacksmith"
         self.last = decision
-        common.log(f"overflow dry run: {decision} ({waiting} CPU or memory waits); staying local")
+        source = (f"Actions run {run}" if isinstance(run, str) and len(run) <= 20
+                  and run.isascii() and run.isdecimal() else "manual")
+        common.log(f"overflow dry run ({source}): {decision} ({waiting} CPU or memory waits); staying local")
         return decision
