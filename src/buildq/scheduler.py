@@ -752,6 +752,13 @@ class SchedulerMixin:
 
     SETTLE_SECONDS = 30
 
+    def memory_blocked(self) -> bool:
+        return self.machine.psi_mem > self.cfg.mem_psi_block and self.memory_scarce()
+
+    def at_job_limit(self, lane: str, count: int, per_lane: collections.Counter) -> bool:
+        return per_lane[lane] >= self.lane(lane).extra_jobs and count - sum(
+            min(n, self.lane(name).extra_jobs) for name, n in per_lane.items()) >= self.cfg.max_jobs
+
     def schedule(self, now: float) -> None:
         if self.stopping:
             return
@@ -860,11 +867,10 @@ class SchedulerMixin:
                 # everything else for nothing.)
                 holds = (holder.state == "queued" and not self.full_hold(holder, now) and self.full_hold(t, now)
                          and t.est_mem <= m.mem_available + ours_now - cfg.mem_floor)
-            elif m.psi_mem > cfg.mem_psi_block and self.memory_scarce():
+            elif self.memory_blocked():
                 reason = ("memory-pressure", f"memory pressure is {m.psi_mem:.0f}% (no new build above "
                                              f"{cfg.mem_psi_block:g}%)")
-            elif per_lane[t.lane] >= lane.extra_jobs and count - sum(
-                    min(n, self.lane(name).extra_jobs) for name, n in per_lane.items()) >= cfg.max_jobs:
+            elif self.at_job_limit(t.lane, count, per_lane):
                 # Up to extra_jobs builds of a lane run on top of max_jobs, so a lane of quick builds
                 # is never kept waiting for a turn by slow ones; past those it shares the rest.
                 # A count limit alone never authorizes stopping another build.

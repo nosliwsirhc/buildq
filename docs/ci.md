@@ -122,3 +122,123 @@ available. See the mode in `buildq top` and the last probe on wide screens, or b
 under `overflow_trial` in `buildq status --json` once active or probed.
 Reading either view never consumes a simulated offer. The queue sees only builds
 already submitted here. It cannot count jobs still waiting for a runner at GitHub.
+
+## Choose a runner for a portable Linux check
+
+Use this only in a trusted workflow, before the check enters GitHub's queue.
+Keep deploys, local files and containers, Mac and Windows jobs on their existing
+runners. Nothing here moves a queued job or forwards a local build command.
+
+```sh
+buildq overflow --dry-run --hosted github
+buildq overflow --dry-run --peer lab=ci@lab.example --hosted blacksmith
+buildq overflow --dry-run --peer lab=lab --peer desk=desk.example --cores 4 --memory-mib 8192
+```
+
+The original command with no targets still simulates Blacksmith without contacting
+anyone. Named peers opt into a small SSH query **even in dry runs**. Only after
+the pressure gate above opens does the client ask those machines in parallel.
+The first ready peer in argument order wins. Remaining checks are cancelled. With no peers, or when every peer
+says busy, the explicitly selected hosted provider may take the job. A missing,
+incompatible or unclear answer blocks hosted use. A ready peer can still help.
+Omit `--hosted` to use only your own machines. The daemon checks the queue again
+after the replies. The original no-target trial, targeted dry runs and live choices each have
+their own five-minute limit shared across destinations. A local choice uses no allowance.
+
+### Opt into live routing
+
+A live call prints one key, such as `local`, `peer-lab`, `github` or `blacksmith`.
+It has **no default hosted provider**. Outside Actions or on a repeat attempt
+it prints `local`. A missing or outdated daemon also returns exit code 75.
+The key is a choice, not confirmation that a job started. See `last_live` under
+`overflow_trial` in JSON status, the wide top display and the daemon log.
+
+Adapt this example **only for a trusted branch and portable job**. Restrict
+who can change the workflow. Never run untrusted pull requests on your machines
+or pass branch names, job inputs or checkout contents to the selector. Keep
+the selection step free of checkout, credentials and secrets. The local job
+must be able to start first, so use an existing early job with an available
+local runner. Each private machine must be registered with GitHub and have its
+own unique label. Check that hosted access, spending limits and the selected
+runner's resources are suitable before enabling this. [GitHub billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
+and [Blacksmith limits](https://docs.blacksmith.sh/blacksmith-administration/spend-limits)
+are separate. Buildq enforces neither budget.
+
+```yaml
+name: Portable check
+on:
+  push:
+    branches: [main]
+permissions: {}
+jobs:
+  choose:
+    runs-on: [self-hosted, home-linux]
+    outputs:
+      labels: ${{ steps.pick.outputs.labels }}
+    steps:
+      - id: pick
+        shell: bash
+        run: |
+          b=$(command -v buildq || echo "$HOME/.local/bin/buildq")
+          key=$(timeout -k 1s 15s "$b" overflow --live --peer lab=ci@lab.example --hosted github) || key=local
+          case "$key" in
+            peer-lab) labels='["self-hosted","lab-linux"]' ;;
+            github) labels='["ubuntu-24.04"]' ;;
+            *) labels='["self-hosted","home-linux"]' ;;
+          esac
+          echo "labels=$labels" >> "$GITHUB_OUTPUT"
+  check:
+    needs: choose
+    runs-on: ${{ fromJSON(github.run_attempt == '1' && needs.choose.outputs.labels || '["self-hosted","home-linux"]') }}
+    steps:
+      - run: uname -m
+```
+
+To choose Blacksmith instead, change the flag to `--hosted blacksmith` and
+replace the GitHub branch of the case with
+`blacksmith) labels='["blacksmith-2vcpu-ubuntu-2404"]' ;;`.
+Only fixed, reviewed labels reach [runs-on](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts).
+GitHub sends the job, its permissions and any checked-out code to the chosen
+runner. If a runner becomes unavailable after selection, GitHub can leave the
+job queued [for up to 24 hours](https://docs.github.com/en/actions/reference/runners/self-hosted-runners). Buildq neither cancels nor resubmits it. If the selection job itself
+fails or cannot start, its dependent check cannot start either.
+
+### Open capacity check over SSH
+
+Use up to four `--peer name=[user@]host` arguments. Names start with a lowercase
+letter followed by up to 30 lowercase letters, digits or hyphens. Use a real
+LAN or tailnet DNS name or IPv4 address. The client uses OpenSSH on port 22
+with existing known host keys, batch mode, no forwarding and no SSH config
+files. Prefer a dedicated key with `--identity "$HOME/.ssh/buildq_capacity"`
+for all listed peers. An empty or unreadable key path is an error. Omit the flag
+to use default keys or a loaded agent. On the peer make
+`buildq overflow --capacity` available on the noninteractive PATH, under the
+account running its local daemon and one Actions runner. Restrict that key in
+`authorized_keys` with `restrict,command="/absolute/path/to/buildq overflow --capacity"` before the public key. No buildq port or GitHub token is required.
+
+Any program can implement this [JSON-RPC 2.0](https://www.jsonrpc.org/specification)
+profile. The method is specific to buildq. Read one UTF-8 line on stdin, write
+one line on stdout and exit successfully within four seconds. Each line is at
+most 1024 bytes including LF. Use integer ID 1, no batches or notifications.
+Examples use the default requirements. Cores and memory in MiB are positive
+integers up to 65536 cores and 2^40 MiB. This version supports Linux x64 only.
+The built-in responder allows two seconds for the complete input line.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"buildq.capacity.v1","params":{"os":"linux","arch":"x64","cores":2,"memory_mib":4096}}
+{"jsonrpc":"2.0","id":1,"result":"ready"}
+```
+
+Reply with exactly this envelope and `ready`, `busy` or `unknown`. Only report
+busy for a compatible machine with insufficient room. Errors, timeouts, other
+platforms and unexpected output mean unknown. No host can supply a runner label.
+The built-in responder expects one Linux Actions runner under its user. A missing
+or ambiguous Runner.Listener means unknown. A running Runner.Worker means busy
+when the queue sample is usable. Buildq checks the sampled CPU and memory budget,
+held resources, pressure, default lane job limit and queue. A resource backlog
+counts as busy. A paused or stale queue cannot authorize hosted overflow. If a build has
+just started, the responder waits for a fresh sample before it can report room.
+Until then it returns unknown.
+It cannot check whether the Actions runner is online, reserve a slot, validate
+toolchains or predict disk usage. Configure only compatible, trusted runners.
+The SSH query includes no source, command arguments from the build or run ID.

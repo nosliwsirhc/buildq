@@ -353,7 +353,7 @@ A ticket is a UUID; any unique prefix of four or more characters works in its pl
 | [Using buildq](docs/usage.md) | every option, exit codes, joining and reusing builds, `run` vs `submit`, notifications, environment variables |
 | [How buildq decides](docs/scheduling.md) | when a build starts, the order, memory shedding, past the peak, estimates, cores, lanes |
 | [Coding agents](docs/agents.md) | shims, the Rust guard, the agents' skill, migrating from a slot script |
-| [CI jobs](docs/ci.md) | queueing a workflow step on a self-hosted runner, `ci_first`, a new step's first run |
+| [CI jobs](docs/ci.md) | queueing a workflow step, `ci_first`, and optional local-first GitHub, Blacksmith or LAN runner selection |
 | [Operating buildq](docs/operations.md) | logs, the memory watch, restarts, updates and auto-update, files, analytics, `buildq top`, configuration errors, reboots, reports, GitHub statuses |
 | [Non-systemd Linux & init systems](init/README.md) | running on Alpine/OpenRC, Void/runit, Gentoo, Artix/s6/dinit, Devuan/SysVinit, WSL2 and containers, plus optional cgroup v2 delegation |
 | [Benchmarking](docs/benchmark.md) | replaying builds against the scheduler: comparing buildq against no queue and fixed slots, two versions or configurations, or a trace from your machine |

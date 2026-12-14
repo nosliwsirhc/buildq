@@ -25,6 +25,7 @@ import uuid
 
 from . import common, machine
 from .common import FINISHED, VERSION
+from .child import command_output, stream_command
 
 socket_path = common.default_socket
 state_dir = common.default_state_dir
@@ -627,32 +628,6 @@ SOURCE_BYTES = 64 << 20  # tracked changes plus untracked contents hashed at mos
 SOURCE_FILES = 20000  # untracked or ignored files looked at, at most
 
 
-def _find_prctl():
-    try:
-        import ctypes
-        return ctypes.CDLL(None, use_errno=True).prctl
-    except (ImportError, OSError, AttributeError):  # a Python without ctypes, a libc without prctl
-        return None
-
-
-PRCTL = _find_prctl()  # looked up once, here, not in each child
-
-
-def die_with(parent: int):
-    """For a child about to exec: be killed if `parent` dies (PR_SET_PDEATHSIG), so a git started for
-    a fingerprint never outlives a helper killed for taking too long; and if it died already, between
-    the fork and here, go at once."""
-    def setup() -> None:
-        if PRCTL is not None:
-            try:
-                PRCTL(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
-            except Exception:
-                pass
-        if os.getppid() != parent:
-            os._exit(1)
-    return setup
-
-
 class GitReader:
     """Runs git under one deadline: output is read as it comes (select, then os.read), and a git
     that overruns, or that the reader stops, is killed with its whole process group."""
@@ -669,56 +644,10 @@ class GitReader:
     def stream(self, where: str, args: list[str], on_chunk) -> bool:
         """Feed git's output to on_chunk as it arrives; False on an error, at the deadline, or when
         on_chunk returns False."""
-        if self.left() <= 0:
-            return False
-        try:
-            proc = subprocess.Popen([*self.BASE, "-C", where, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, env=self.env, start_new_session=True,
-                                    preexec_fn=die_with(os.getpid()))
-        except (OSError, subprocess.SubprocessError):
-            return False
-        fd, ok = proc.stdout.fileno(), True
-        try:
-            while True:
-                left = self.left()
-                if left <= 0 or not select.select([fd], [], [], left)[0]:
-                    ok = False
-                    break
-                chunk = os.read(fd, 1 << 16)
-                if not chunk:
-                    break
-                if on_chunk(chunk) is False:
-                    ok = False
-                    break
-        except OSError:
-            ok = False
-        finally:
-            proc.stdout.close()
-            if not ok:
-                self.kill(proc)
-            try:
-                proc.wait(max(0.1, self.left()))
-            except subprocess.TimeoutExpired:
-                self.kill(proc)
-                proc.wait()
-                ok = False
-        return ok and proc.returncode == 0
-
-    @staticmethod
-    def kill(proc) -> None:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
+        return stream_command([*self.BASE, "-C", where, *args], self.deadline, on_chunk, env=self.env)
 
     def output(self, where: str, args: list[str], limit: int = 1 << 20) -> bytes | None:
-        parts, size = [], [0]
-
-        def take(chunk):
-            size[0] += len(chunk)
-            parts.append(chunk)
-            return size[0] <= limit
-        return b"".join(parts) if self.stream(where, args, take) else None
+        return command_output([*self.BASE, "-C", where, *args], self.deadline, limit, env=self.env)
 
     def names(self, where: str, args: list[str], cap: int = SOURCE_FILES) -> list[bytes] | None:
         """NUL-separated names from `git ls-files -z ...`, giving up past `cap` of them."""
@@ -1399,13 +1328,54 @@ def cmd_list(args) -> int:
 
 
 def cmd_overflow(args) -> int:
-    # One local clock. Give the daemon a shorter deadline than the reply timeout so
-    # an old request buffered behind a stalled tick cannot use up the next offer.
-    reply = request({"op": "overflow_trial", "run": os.environ.get("GITHUB_RUN_ID"),
-                     "deadline": time.monotonic() + 3}, timeout=3.5, connect_timeout=1)
-    if not isinstance(reply, dict) or reply.get("type") != "overflow_trial" or not isinstance(reply.get("decision"), str):
-        note("overflow dry run unavailable; staying local")
+    from . import peers
+    from .overflow import valid_run
+
+    if args.capacity:
+        print(json.dumps(peers.answer(peers.read_query(sys.stdin.fileno()), request)))
+        return 0
+
+    def unavailable():
+        if args.live:
+            print("local")
+        note("overflow unavailable; staying local")
         return 75
+
+    run = os.environ.get("GITHUB_RUN_ID")
+    if args.live and (os.environ.get("GITHUB_ACTIONS") != "true" or not valid_run(run)
+                      or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"):
+        print("local")
+        return 0
+    machines = args.peer
+
+    # The old, entirely local probe keeps its original wire format and output.
+    legacy = args.dry_run and not machines and not args.hosted
+    op = "overflow_trial" if legacy else "overflow_choice"
+    msg = {"op": op, "run": run}
+    if not legacy:
+        msg["live"] = args.live
+    if not legacy and not machines:
+        msg["candidate"] = args.hosted or "local"
+
+    def ask():
+        # A stalled daemon must not spend an offer on a request that already timed out.
+        return request(dict(msg, deadline=time.monotonic() + 3), timeout=3.5, connect_timeout=1)
+
+    reply = ask()
+    if not isinstance(reply, dict) or reply.get("type") != op:
+        return unavailable()
+    if not legacy and machines:
+        if reply.get("choice", "") is None:
+            msg["candidate"], msg["unknown"] = peers.choose(
+                machines, args.hosted, args.cores, args.memory_mib, args.identity)
+            reply = ask()
+        elif reply.get("choice") != "local":
+            return unavailable()
+    if not isinstance(reply, dict) or reply.get("type") != op or not isinstance(reply.get("decision"), str):
+        return unavailable()
+    if args.live:
+        if reply["decision"] != reply.get("choice") or reply["choice"] not in ("local", msg.get("candidate")):
+            return unavailable()
     print(reply["decision"])
     return 0
 
@@ -2227,8 +2197,18 @@ def _main(argv=None) -> int:
     prio_mode.add_argument("--after", metavar="TICKET", help="move immediately after another queued build")
     prio.add_argument("priority", nargs="?", type=int, help="new priority (-1000..1000); higher runs first")
     prio.add_argument("--json", action="store_true")
-    overflow = sub.add_parser("overflow", help="record one hypothetical CI placement; always stay local")
-    overflow.add_argument("--dry-run", required=True, action="store_true", help="simulate one eligible job")
+    overflow = sub.add_parser("overflow", help="choose a runner for one portable GitHub Actions job",
+                              allow_abbrev=False)
+    mode = overflow.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--dry-run", action="store_true", help="simulate placement only (Blacksmith if no targets given)")
+    mode.add_argument("--live", action="store_true", help="print a routing key for a trusted Actions workflow")
+    mode.add_argument("--capacity", action="store_true", help="answer one SSH capacity query on standard input")
+    overflow.add_argument("--hosted", choices=("github", "blacksmith"), help="allow this hosted fallback")
+    overflow.add_argument("--peer", action="append", default=[], metavar="NAME=HOST",
+                          help="ask an owned Linux x64 runner over SSH (up to four, in order)")
+    overflow.add_argument("--identity", help="dedicated SSH private key path for the named peers")
+    overflow.add_argument("--cores", type=int, help="cores needed on a peer (default 2)")
+    overflow.add_argument("--memory-mib", type=int, help="memory needed on a peer (default 4096 MiB)")
     pause = sub.add_parser("pause", help="start nothing new until `buildq resume`; running builds carry on")
     pause.add_argument("reason", nargs="*", help="why, for everyone who sees the queue waiting")
     sub.add_parser("resume", help="start queued builds again")
@@ -2272,6 +2252,24 @@ def _main(argv=None) -> int:
     source = sub.add_parser("source", help=argparse.SUPPRESS)
     source.add_argument("directory")
     args = parser.parse_args(argv)
+    if args.cmd == "overflow":
+        from . import peers
+        from .overflow import valid_capacity
+        try:
+            args.peer = peers.parse_peers(args.peer)
+        except ValueError as exc:
+            overflow.error(str(exc))
+        if args.capacity and (args.peer or args.hosted):
+            overflow.error("--capacity takes no routing options")
+        if not args.peer and any(v is not None for v in (args.cores, args.memory_mib, args.identity)):
+            overflow.error("--cores, --memory-mib and --identity require --peer")
+        if args.identity is not None and not (
+                args.identity.strip() and os.path.isfile(args.identity) and os.access(args.identity, os.R_OK)):
+            overflow.error("--identity requires a readable key file")
+        args.cores = 2 if args.cores is None else args.cores
+        args.memory_mib = 4096 if args.memory_mib is None else args.memory_mib
+        if not valid_capacity(args.cores, args.memory_mib):
+            overflow.error("invalid capacity requirements")
     handlers = {"submit": cmd_submit, "run": cmd_run, "status": cmd_status, "list": cmd_list, "wait": cmd_wait,
                 "logs": cmd_logs, "cancel": cmd_cancel, "priority": cmd_priority, "pause": cmd_pause, "resume": cmd_resume,
                 "overflow": cmd_overflow, "report": cmd_report, "help": cmd_help, "daemon": cmd_daemon, "ping": cmd_ping,

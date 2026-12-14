@@ -15,6 +15,7 @@ import threading
 import time
 
 from . import client
+from .child import die_with
 from .common import CI_UNITS, MIB
 
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
@@ -295,7 +296,7 @@ class DirSizes:
             command = ["ionice", "-c3", *command]
         try:
             proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, preexec_fn=client.die_with(os.getpid()),
+                                    stderr=subprocess.PIPE, preexec_fn=die_with(os.getpid()),
                                     env={**os.environ, "LC_ALL": "C"})  # (its messages are matched below)
         except OSError:
             return b"", b"", False
@@ -1387,6 +1388,8 @@ def render_screen(snap: dict, width: int, height: int, *, view: str = "main", se
                   + (f"room {client.fmt_size(room)}" if room >= 0 else f"over by {client.fmt_size(-room)}"), "")]
     if trial and wide and top_h:
         head += [("  Overflow trial " + ("ON" if trial["active"] else "off"), "warn" if trial["active"] else "dim")]
+        if trial.get("last_live"):
+            head += [(f"  live choice: {trial['last_live']}", "")]
         if trial.get("last"):
             head += [(f"  last: {trial['last']}", "")]
     c.spans(0, 0, head, width)
