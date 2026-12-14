@@ -75,6 +75,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
         self.watchers: dict[str, set[Conn]] = collections.defaultdict(set)
         self.helpers: list[tuple[subprocess.Popen, float]] = []
         self.budget: dict = {}
+        self.peer_memory_stale = False
         self.stopping = False
         self.last_prune = -1e9
         self.last_rebalance = -1e9
@@ -1358,7 +1359,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
         """Answer from a recent local sample. No ticket details leave this machine."""
         sampled, room, running = self.overflow.sampled, self.budget, self.active()
         if (self.stopping or self.paused is not None or sampled is None or now - sampled > 5
-                or not room or room["running"] != len(running)):
+                or not room or self.peer_memory_stale or room["running"] != len(running)):
             return "unknown"
         lanes = collections.Counter(t.lane for t in running)
         if (self.capacity_waits() or self.memory_blocked()

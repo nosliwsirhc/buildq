@@ -80,6 +80,44 @@ class OverflowTests(unittest.TestCase):
 
 
 class CapacityTests(DaemonCase):
+    def check_resize(self, *, transfer=False, scale=True):
+        # A two-core build needs 2 GiB. At eight cores it can reserve 6 GiB
+        # more, leaving only 2 GiB of the 8 GiB available at the last sample.
+        d, m = self.daemon, self.machine
+        d.cfg.scale_mem_with_cores = "always" if scale else "never"
+        if transfer:
+            donor = self.submit()
+            donor.elastic, donor.cores_now = True, float(donor.granted)
+        m.busy = m.busy_now = m.ncpu - 2
+        t = self.submit(("cargo", "test"), env={"GITHUB_ACTIONS": "true", "RUNNER_NAME": "ci"} if transfer else {})
+        self.assertEqual(t.granted, 2)
+        t.elastic, t.cores_now, t.want = True, 2.0, 8
+        t.mem_cores, t.mem_base, t.est_mem = 2, 2 * GIB, 2 * GIB
+        m.busy = m.busy_now = m.ncpu if transfer else m.ncpu - 6
+        m.mem_available = d.cfg.mem_floor + sum(job.est_mem for job in d.active()) + 8 * GIB
+        d.schedule(self.now + 120)
+        d.overflow.observe(100, 0)
+        self.assertEqual(d.peer_capacity(100, 1, 4096), "ready")
+
+        d.rebalance(self.now + 120)
+        self.assertEqual(t.granted, 8)
+        self.assertEqual(t.est_mem, (8 if scale else 2) * GIB)
+        self.assertEqual(d.peer_capacity(100, 1, 4096), "unknown" if scale else "ready")
+        d.rebalance(self.now + 120)  # A no-op pass cannot refresh a stale budget.
+        self.assertEqual(d.peer_capacity(100, 1, 4096), "unknown" if scale else "ready")
+        d.schedule(self.now + 121)
+        self.assertEqual(d.budget["free_mem"], (2 if scale else 8) * GIB)
+        self.assertEqual(d.peer_capacity(101, 1, 4096), "busy" if scale else "ready")
+
+    def test_peer_waits_for_fresh_budget_after_idle_core_growth(self):
+        self.check_resize()
+
+    def test_peer_waits_for_fresh_budget_after_transfer_to_ci(self):
+        self.check_resize(transfer=True)
+
+    def test_peer_stays_eligible_when_more_cores_cost_no_memory(self):
+        self.check_resize(scale=False)
+
     def test_expired_probe_cannot_consume_an_offer(self):
         conn = mock.Mock()
         for deadline in (0, None, True, float("inf"), float("nan")):

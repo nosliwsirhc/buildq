@@ -236,9 +236,10 @@ The built-in responder expects one Linux Actions runner under its user. A missin
 or ambiguous Runner.Listener means unknown. A running Runner.Worker means busy
 when the queue sample is usable. Buildq checks the sampled CPU and memory budget,
 held resources, pressure, default lane job limit and queue. A resource backlog
-counts as busy. A paused or stale queue cannot authorize hosted overflow. If a build has
-just started, the responder waits for a fresh sample before it can report room.
-Until then it returns unknown.
+counts as busy. A paused or stale queue cannot authorize hosted overflow.
+After a build starts or gains cores that reserve extra memory, the responder
+returns unknown until the scheduler refreshes its budget. A change in cores
+alone leaves the memory estimate usable.
 It cannot check whether the Actions runner is online, reserve a slot, validate
 toolchains or predict disk usage. Configure only compatible, trusted runners.
 The SSH query includes no source, command arguments from the build or run ID.
