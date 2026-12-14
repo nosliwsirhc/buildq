@@ -285,6 +285,14 @@ class PeerTests(unittest.TestCase):
         self.assertEqual(result, ("peer-a", False))
         self.assertEqual(cancelled, [True])
 
+    def test_cancelled_or_empty_identity_never_starts_ssh(self):
+        rx, tx = socket.socketpair()
+        with rx, tx, mock.patch.object(subprocess, "Popen") as start:
+            self.assertEqual(peers.check("lab", b"query", "  "), "unknown")
+            tx.shutdown(socket.SHUT_WR)
+            self.assertEqual(peers.check("lab", b"query", cancel=rx), "unknown")
+            start.assert_not_called()
+
     def test_partial_line_deadline(self):
         rx, tx = socket.socketpair()
         with rx, tx, mock.patch.object(time, "monotonic", side_effect=[0, 1, 3]):
@@ -293,6 +301,8 @@ class PeerTests(unittest.TestCase):
 
     def test_invalid_options_even_outside_actions(self):
         for args in (["--live", "--peer", "A=one"], ["--capacity", "--hosted", "github"],
+                     ["--live", "--peer", "a=host", "--identity", ""],
+                     ["--dry-run", "--peer", "a=host", "--identity", os.devnull],
                      ["--dry-run", "--cores", "1"], ["--live", "--peer", "a=host", "--cores", "65537"]):
             with mock.patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit) as exc:
                 client.main(["overflow", *args])
@@ -312,6 +322,8 @@ class PeerTests(unittest.TestCase):
                                (good.replace(b"busy", b"github"), "unknown")):
             def fake(argv, **kw):
                 self.assertEqual(argv[-3:], ["--", "lab", "buildq overflow --capacity"])
+                self.assertFalse(kw["start_new_session"])
+                self.assertIsNone(kw["preexec_fn"])
                 self.assertIn("-oStrictHostKeyChecking=yes", argv)
                 self.assertIn("-oIdentitiesOnly=yes", argv)
                 self.assertIn("-oUpdateHostKeys=no", argv)

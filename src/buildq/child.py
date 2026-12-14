@@ -48,18 +48,20 @@ def read_chunk(fd, deadline, cancel=None, size=1 << 16) -> bytes | None:
     return os.read(fd, size)
 
 
-def stream_command(argv, deadline, on_chunk, *, env=None, data=None, cancel=None) -> bool:
+def stream_command(argv, deadline, on_chunk, *, env=None, data=None, cancel=None, own_group=True) -> bool:
     """Children get no stdin except an optional single small protocol message."""
     if time.monotonic() >= deadline:
         return False
-    # preexec_fn can deadlock after fork in threaded clients. Keep SSH in the
-    # caller's group so a workflow timeout also terminates outstanding checks.
-    separate = threading.active_count() == 1
+    # Keep group ownership independent of thread count. Only the pre-exec
+    # hook needs a single-threaded caller to avoid deadlocks after fork.
+    setup = die_with(os.getpid()) if own_group and threading.active_count() == 1 else None
     try:
+        if cancel is not None and select.select([cancel], [], [], 0)[0]:
+            return False
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL if data is None else subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
-                                start_new_session=separate, preexec_fn=die_with(os.getpid()) if separate else None)
-    except (OSError, subprocess.SubprocessError):
+                                start_new_session=own_group, preexec_fn=setup)
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
     try:
         if data is not None:
@@ -80,7 +82,7 @@ def stream_command(argv, deadline, on_chunk, *, env=None, data=None, cancel=None
         proc.stdout.close()
         if proc.returncode is None:
             try:
-                if separate:
+                if own_group:
                     os.killpg(proc.pid, signal.SIGKILL)
                 else:
                     proc.kill()
@@ -89,7 +91,7 @@ def stream_command(argv, deadline, on_chunk, *, env=None, data=None, cancel=None
             proc.wait()
 
 
-def command_output(argv, deadline, limit, *, env=None, data=None, cancel=None) -> bytes | None:
+def command_output(argv, deadline, limit, *, env=None, data=None, cancel=None, own_group=True) -> bytes | None:
     buf = bytearray()
 
     def take(chunk):
@@ -98,4 +100,5 @@ def command_output(argv, deadline, limit, *, env=None, data=None, cancel=None) -
         buf.extend(chunk)
         return True
 
-    return bytes(buf) if stream_command(argv, deadline, take, env=env, data=data, cancel=cancel) else None
+    ok = stream_command(argv, deadline, take, env=env, data=data, cancel=cancel, own_group=own_group)
+    return bytes(buf) if ok else None

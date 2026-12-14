@@ -105,10 +105,13 @@ def check(host: str, data: bytes, identity: str | None = None, cancel=None) -> s
     # A static remote command, pinned host keys and no inherited SSH config or forwards.
     argv = ["ssh", "-F", "none", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
             "-oClearAllForwardings=yes", "-oUpdateHostKeys=no", "-oConnectTimeout=2"]
-    if identity:
+    if identity is not None:
+        if not identity.strip():
+            return "unknown"
         argv.extend(["-i", identity, "-oIdentitiesOnly=yes"])
     argv.extend(["--", host, "buildq overflow --capacity"])
-    buf = command_output(argv, time.monotonic() + 4, LIMIT, data=data, cancel=cancel)
+    # Keep SSH in the workflow's process group so timeout also stops the probes.
+    buf = command_output(argv, time.monotonic() + 4, LIMIT, data=data, cancel=cancel, own_group=False)
     if not buf:
         return "unknown"
     try:
@@ -134,13 +137,13 @@ def choose(peers: dict[str, str], hosted: str | None, cores: int, memory_mib: in
         # Closing the write end wakes every outstanding read, without waiting for
         # the slowest lower-priority host after an earlier one has said ready.
         cancel, signal = socket.socketpair()
-        with cancel, signal, ThreadPoolExecutor(max_workers=len(peers)) as pool:
+        # Exit signal first, even on interrupt, before the pool joins workers.
+        with cancel, ThreadPoolExecutor(max_workers=len(peers)) as pool, signal:
             answers = {name: pool.submit(check, host, data, identity, cancel) for name, host in peers.items()}
             unknown = False
             for name, future in answers.items():
                 status = future.result()
                 if status == "ready":
-                    signal.shutdown(socket.SHUT_WR)
                     return name, False
                 if status != "busy":
                     unknown = True

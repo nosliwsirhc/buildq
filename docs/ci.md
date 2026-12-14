@@ -143,7 +143,7 @@ says busy, the explicitly selected hosted provider may take the job. A missing,
 incompatible or unclear answer blocks hosted use. A ready peer can still help.
 Omit `--hosted` to use only your own machines. The daemon checks the queue again
 after the replies. The original no-target trial, targeted dry runs and live choices each have
-their own five-minute limit shared across destinations. A local choice spends neither allowance.
+their own five-minute limit shared across destinations. A local choice uses no allowance.
 
 ### Opt into live routing
 
@@ -210,7 +210,8 @@ letter followed by up to 30 lowercase letters, digits or hyphens. Use a real
 LAN or tailnet DNS name or IPv4 address. The client uses OpenSSH on port 22
 with existing known host keys, batch mode, no forwarding and no SSH config
 files. Prefer a dedicated key with `--identity "$HOME/.ssh/buildq_capacity"`
-for all listed peers. Otherwise SSH uses default keys or a loaded agent. On the peer make
+for all listed peers. An empty or unreadable key path is an error. Omit the flag
+to use default keys or a loaded agent. On the peer make
 `buildq overflow --capacity` available on the noninteractive PATH, under the
 account running its local daemon and one Actions runner. Restrict that key in
 `authorized_keys` with `restrict,command="/absolute/path/to/buildq overflow --capacity"` before the public key. No buildq port or GitHub token is required.

@@ -2263,6 +2263,9 @@ def _main(argv=None) -> int:
             overflow.error("--capacity takes no routing options")
         if not args.peer and any(v is not None for v in (args.cores, args.memory_mib, args.identity)):
             overflow.error("--cores, --memory-mib and --identity require --peer")
+        if args.identity is not None and not (
+                args.identity.strip() and os.path.isfile(args.identity) and os.access(args.identity, os.R_OK)):
+            overflow.error("--identity requires a readable key file")
         args.cores = 2 if args.cores is None else args.cores
         args.memory_mib = 4096 if args.memory_mib is None else args.memory_mib
         if not valid_capacity(args.cores, args.memory_mib):
