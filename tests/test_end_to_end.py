@@ -414,6 +414,14 @@ class EndToEnd(Harness):
         self.assertEqual(self.q("status", "zzzz").returncode, 1)
         self.assertEqual(self.q("wait", "zzzz").returncode, 1)
 
+    def test_overflow_probe_records_a_decision_without_submitting_a_job(self):
+        reply = self.q("overflow", "--dry-run")
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual(reply.stdout.strip(), "local")
+        status = self.daemon.request({"op": "status"})
+        self.assertEqual(status["overflow_trial"], {"active": False, "last": "local"})
+        self.assertFalse(status["running"] or status["queued"])
+
     def test_status_overview(self):
         ticket = self.submit("sleep", "3")
         self.wait_for(ticket, ("running",))

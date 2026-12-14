@@ -1377,6 +1377,11 @@ def render_screen(snap: dict, width: int, height: int, *, view: str = "main", se
     state = ("daemon not answering" if ov is None else
              f"PAUSED: {(ov.get('paused') or {}).get('reason') or ''}" if ov.get("paused") else f"buildqd {ov.get('version', '')}")
     head = [("buildq top", "title"), (f"  {stamp}  ", ""), (state, "bad" if ov is None or ov.get("paused") else "dim")]
+    trial = (ov or {}).get("overflow_trial")
+    if trial:
+        head += [("  Overflow trial " + ("ON" if trial["active"] else "off"), "warn" if trial["active"] else "dim")]
+        if trial.get("last"):
+            head += [(f"  last: {trial['last']}", "")]
     if not (wide and top_h) and m.get("busy") is not None:
         cores = m.get("cores") or 1
         head += [(f"   CPU {bar(m['busy'] / cores, 10)} {m['busy']:.1f} of {cores} busy", level(m["busy"] / cores))]

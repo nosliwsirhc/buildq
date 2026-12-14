@@ -32,6 +32,7 @@ from .github import GitHubMixin
 from .history import History
 from .machine import Machine, T3_THREAD_VAR, user_manager_cgroup
 from .metrics import Metrics, WAIT_COLUMN, WAIT_COLUMNS
+from .overflow import OverflowTrial
 from .runners import CgroupRunner, DirectRunner, Jobserver, SystemdRunner
 from .scheduler import SchedulerMixin
 from .ticket import Conn, Ticket
@@ -70,6 +71,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
         self.history = History(os.path.join(state_dir, "history.jsonl"), self.cfg.history_keys)
         self.metrics = Metrics(os.path.join(state_dir, "metrics.db"))
         self.tickets: dict[str, Ticket] = {}
+        self.overflow = OverflowTrial()
         self.watchers: dict[str, set[Conn]] = collections.defaultdict(set)
         self.helpers: list[tuple[subprocess.Popen, float]] = []
         self.budget: dict = {}
@@ -1344,6 +1346,12 @@ class Daemon(GitHubMixin, SchedulerMixin):
             "mem_high": t.mem_high + t.attempts_mem_high, "mem_wait": round(t.mem_wait_some + t.attempts_mem_wait, 1),
         })
 
+    def capacity_waits(self) -> int:
+        if self.paused is not None or self.stopping:
+            return 0
+        return sum(1 for t in self.tickets.values() if t.state == "queued"
+                   and WAIT_COLUMN.get(t.reason_cat) in ("wait_cpu", "wait_memory"))
+
     def observe_metrics(self, now: float) -> None:
         """This tick's numbers, added to the minute the analytics file will get."""
         if not self.cfg.metrics:
@@ -1567,6 +1575,8 @@ class Daemon(GitHubMixin, SchedulerMixin):
             "queued": [self.ticket_row(t, now, i) for i, t in enumerate(queue)],
             "recent": [self.ticket_row(t, now) for t in reversed(recent)],
         }
+        if self.overflow.active or self.overflow.last is not None:
+            out["overflow_trial"] = {"active": self.overflow.active, "last": self.overflow.last}
         if self.cfg.github_status:
             out["github_status"] = self.github_status_summary()
         if self.tick_ms:
@@ -1617,6 +1627,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
         self.scan_flock_slots(now)
         mark("flock")
         self.schedule(now)
+        self.overflow.observe(time.monotonic(), self.capacity_waits())
         mark("schedule")
         self.make_room_for_ci(now)
         mark("ci_room")
@@ -1916,6 +1927,9 @@ class Daemon(GitHubMixin, SchedulerMixin):
         elif op == "resume":
             self.resume(now)
             conn.send({"type": "paused", "paused": None})
+        elif op == "overflow_trial":
+            decision = self.overflow.probe(time.monotonic(), self.capacity_waits())
+            conn.send({"type": "overflow_trial", "decision": decision})
         elif op == "retry_statuses":
             repo = msg.get("repo")
             repo = str(repo) if isinstance(repo, str) and repo else None

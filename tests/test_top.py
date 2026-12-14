@@ -120,6 +120,12 @@ class Top(unittest.TestCase):
         """The running build the screen marks as selected."""
         return next(t for t, _ in lines if re.search(r"(▶|>) [0-9a-f]{8}", t))
 
+    def test_overflow_header_distinguishes_mode_and_last_simulation(self):
+        snap = self.snap()
+        snap["overview"]["overflow_trial"] = {"active": False, "last": "would use Blacksmith"}
+        lines, _ = self.draw(snap)
+        self.assertIn("Overflow trial off  last: would use Blacksmith", lines[0][0])
+
     def test_the_screen(self):
         lines, order = self.draw(self.snap(), detail=True, selected="a" * 36)
         text = "\n".join(t for t, _ in lines)

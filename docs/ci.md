@@ -94,3 +94,26 @@ lane rule can tell its runs apart; not after an option (`verify:push --reporter 
 (`npm run verify:push -- docs`), which keep only the script's name. Listing a script trusts that
 argument to be a public label, since it is kept in the history, and each label then starts with no
 history of its own: its first run is planned at the lane's default.
+
+## Simulate overflow for a new CI job
+
+Run `buildq overflow --dry-run` once in a local job that already decides which checks
+are needed, before GitHub queues a portable Linux check. The command records one
+hypothetical decision. All work stays local. It never changes runner labels, sends
+data, cancels a job or changes scheduling. No Blacksmith account or token is needed.
+
+- The trial turns on after at least two builds have been waiting for CPU or memory
+  for three continuous minutes. A disk or workspace wait, a paused queue, or a busy
+  machine with no backlog doesn't qualify.
+- It prints `would use Blacksmith` at most once every five minutes across the daemon.
+  A dip below two requires a fresh three minutes of pressure. Other probes print
+  `local` or `local (cooldown)`.
+- Five minutes with no CPU or memory waits turns the trial off. It stays off for at
+  least five minutes. A sampling gap over five seconds clears pressure history.
+  A daemon restart starts fresh. If the daemon is unreachable or too old, the command
+  exits 75. Keep the original local runner in every case.
+
+Each switch and probe goes to the daemon log. See the mode and last probe in
+`buildq top` or `buildq status --json` under `overflow_trial` once active or probed.
+Reading either view never consumes a simulated offer. The queue sees only builds
+already submitted here. It cannot count jobs still waiting for a runner at GitHub.
