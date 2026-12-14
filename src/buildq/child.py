@@ -37,7 +37,18 @@ def die_with(parent: int):
     return setup
 
 
-def stream_command(argv, deadline, on_chunk, *, env=None, data=None) -> bool:
+def read_chunk(fd, deadline, cancel=None, size=1 << 16) -> bytes | None:
+    """None means deadline or cancellation, empty bytes means EOF."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return None
+    ready = select.select([fd] if cancel is None else [fd, cancel], [], [], left)[0]
+    if not ready or cancel in ready:
+        return None
+    return os.read(fd, size)
+
+
+def stream_command(argv, deadline, on_chunk, *, env=None, data=None, cancel=None) -> bool:
     """Children get no stdin except an optional single small protocol message."""
     if time.monotonic() >= deadline:
         return False
@@ -56,10 +67,9 @@ def stream_command(argv, deadline, on_chunk, *, env=None, data=None) -> bool:
                 proc.stdin.write(data)
         fd = proc.stdout.fileno()
         while True:
-            left = deadline - time.monotonic()
-            if left <= 0 or not select.select([fd], [], [], left)[0]:
+            chunk = read_chunk(fd, deadline, cancel)
+            if chunk is None:
                 return False
-            chunk = os.read(fd, 1 << 16)
             if not chunk:
                 return proc.wait(timeout=max(0, deadline - time.monotonic())) == 0
             if on_chunk(chunk) is False:
@@ -79,7 +89,7 @@ def stream_command(argv, deadline, on_chunk, *, env=None, data=None) -> bool:
             proc.wait()
 
 
-def command_output(argv, deadline, limit, *, env=None, data=None) -> bytes | None:
+def command_output(argv, deadline, limit, *, env=None, data=None, cancel=None) -> bytes | None:
     buf = bytearray()
 
     def take(chunk):
@@ -88,4 +98,4 @@ def command_output(argv, deadline, limit, *, env=None, data=None) -> bytes | Non
         buf.extend(chunk)
         return True
 
-    return bytes(buf) if stream_command(argv, deadline, take, env=env, data=data) else None
+    return bytes(buf) if stream_command(argv, deadline, take, env=env, data=data, cancel=cancel) else None

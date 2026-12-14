@@ -32,7 +32,7 @@ from .github import GitHubMixin
 from .history import History
 from .machine import Machine, T3_THREAD_VAR, user_manager_cgroup
 from .metrics import Metrics, WAIT_COLUMN, WAIT_COLUMNS
-from .overflow import OverflowTrial, valid_run, valid_target
+from .overflow import OverflowTrial, valid_capacity, valid_run, valid_target
 from .runners import CgroupRunner, DirectRunner, Jobserver, SystemdRunner
 from .scheduler import SchedulerMixin
 from .ticket import Conn, Ticket
@@ -1954,7 +1954,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
                 return
             if op == "overflow_capacity":
                 cores, memory = msg.get("cores"), msg.get("memory_mib")
-                if type(cores) is not int or type(memory) is not int or min(cores, memory) < 1:
+                if not valid_capacity(cores, memory):
                     conn.send({"type": "error", "error": "invalid capacity request"})
                     return
                 conn.send({"type": op, "status": self.peer_capacity(current, cores, memory)})

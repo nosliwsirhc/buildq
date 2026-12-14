@@ -7,12 +7,13 @@ import json
 import os
 import platform
 import re
+import socket
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 from . import machine
-from .child import command_output
-from .overflow import valid_target
+from .child import command_output, read_chunk
+from .overflow import valid_capacity, valid_target
 
 METHOD = "buildq.capacity.v1"
 LIMIT = 1024
@@ -51,6 +52,22 @@ def runner_status() -> str:
     return "busy" if workers else "ready"
 
 
+def read_query(fd: int) -> bytes:
+    deadline = time.monotonic() + 2
+    line = bytearray()
+    try:
+        while len(line) < LIMIT:
+            chunk = read_chunk(fd, deadline, size=LIMIT - len(line))
+            if not chunk:
+                break
+            line.extend(chunk)
+            if b"\n" in chunk:
+                return bytes(line) if line.endswith(b"\n") and line.count(b"\n") == 1 else b""
+    except (ValueError, OSError):
+        pass
+    return b""
+
+
 def answer(line: bytes, request) -> dict:
     """Restricted one-line JSON-RPC profile. Bad inputs never reach the queue."""
     reply = {"jsonrpc": "2.0", "id": None}
@@ -66,7 +83,8 @@ def answer(line: bytes, request) -> dict:
         return dict(reply, error={"code": -32601, "message": "Method not found"})
     params = msg.get("params")
     if (not isinstance(params, dict) or set(params) != {"os", "arch", "cores", "memory_mib"}
-            or any(type(params[k]) is not int or params[k] < 1 for k in ("cores", "memory_mib"))):
+            or not all(isinstance(params[k], str) for k in PLATFORM)
+            or not valid_capacity(params["cores"], params["memory_mib"])):
         return dict(reply, error={"code": -32602, "message": "Invalid params"})
     status = "unknown"
     if (all(params[k] == v for k, v in PLATFORM.items()) and platform.system() == "Linux"
@@ -83,14 +101,14 @@ def answer(line: bytes, request) -> dict:
     return dict(reply, result=status)
 
 
-def check(host: str, data: bytes, identity: str | None = None) -> str:
+def check(host: str, data: bytes, identity: str | None = None, cancel=None) -> str:
     # A static remote command, pinned host keys and no inherited SSH config or forwards.
     argv = ["ssh", "-F", "none", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-            "-oClearAllForwardings=yes", "-oConnectTimeout=2"]
+            "-oClearAllForwardings=yes", "-oUpdateHostKeys=no", "-oConnectTimeout=2"]
     if identity:
         argv.extend(["-i", identity, "-oIdentitiesOnly=yes"])
     argv.extend(["--", host, "buildq overflow --capacity"])
-    buf = command_output(argv, time.monotonic() + 4, LIMIT, data=data)
+    buf = command_output(argv, time.monotonic() + 4, LIMIT, data=data, cancel=cancel)
     if not buf:
         return "unknown"
     try:
@@ -113,11 +131,19 @@ def choose(peers: dict[str, str], hosted: str | None, cores: int, memory_mib: in
         query = {"jsonrpc": "2.0", "id": 1, "method": METHOD,
                  "params": dict(PLATFORM, cores=cores, memory_mib=memory_mib)}
         data = (json.dumps(query) + "\n").encode()
-        with ThreadPoolExecutor(max_workers=len(peers)) as pool:
-            answers = {name: pool.submit(check, host, data, identity) for name, host in peers.items()}
-        for name, future in answers.items():
-            if future.result() == "ready":
-                return name, False
-        if any(f.result() != "busy" for f in answers.values()):
-            return "local", True
+        # Closing the write end wakes every outstanding read, without waiting for
+        # the slowest lower-priority host after an earlier one has said ready.
+        cancel, signal = socket.socketpair()
+        with cancel, signal, ThreadPoolExecutor(max_workers=len(peers)) as pool:
+            answers = {name: pool.submit(check, host, data, identity, cancel) for name, host in peers.items()}
+            unknown = False
+            for name, future in answers.items():
+                status = future.result()
+                if status == "ready":
+                    signal.shutdown(socket.SHUT_WR)
+                    return name, False
+                if status != "busy":
+                    unknown = True
+            if unknown:
+                return "local", True
     return hosted or "local", False

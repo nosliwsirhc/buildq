@@ -12,6 +12,11 @@ def valid_run(run) -> bool:
     return isinstance(run, str) and len(run) <= 20 and run.isascii() and run.isdecimal()
 
 
+def valid_capacity(cores, memory_mib) -> bool:
+    return (type(cores) is int and 1 <= cores <= 65536
+            and type(memory_mib) is int and 1 <= memory_mib <= 2**40)
+
+
 def valid_target(name) -> bool:
     return isinstance(name, str) and re.fullmatch(r"local|github|blacksmith|peer-[a-z][a-z0-9-]{0,30}", name) is not None
 

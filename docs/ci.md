@@ -138,7 +138,7 @@ buildq overflow --dry-run --peer lab=lab --peer desk=desk.example --cores 4 --me
 The original command with no targets still simulates Blacksmith without contacting
 anyone. Named peers opt into a small SSH query **even in dry runs**. Only after
 the pressure gate above opens does the client ask those machines in parallel.
-The first ready peer in argument order wins. With no peers, or when every peer
+The first ready peer in argument order wins. Remaining checks are cancelled. With no peers, or when every peer
 says busy, the explicitly selected hosted provider may take the job. A missing,
 incompatible or unclear answer blocks hosted use. A ready peer can still help.
 Omit `--hosted` to use only your own machines. The daemon checks the queue again
@@ -220,7 +220,8 @@ profile. The method is specific to buildq. Read one UTF-8 line on stdin, write
 one line on stdout and exit successfully within four seconds. Each line is at
 most 1024 bytes including LF. Use integer ID 1, no batches or notifications.
 Examples use the default requirements. Cores and memory in MiB are positive
-integers, and this version supports Linux x64 only.
+integers up to 65536 cores and 2^40 MiB. This version supports Linux x64 only.
+The built-in responder allows two seconds for the complete input line.
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"buildq.capacity.v1","params":{"os":"linux","arch":"x64","cores":2,"memory_mib":4096}}
@@ -234,7 +235,9 @@ The built-in responder expects one Linux Actions runner under its user. A missin
 or ambiguous Runner.Listener means unknown. A running Runner.Worker means busy
 when the queue sample is usable. Buildq checks the sampled CPU and memory budget,
 held resources, pressure, default lane job limit and queue. A resource backlog
-counts as busy. A paused or stale queue cannot authorize hosted overflow.
+counts as busy. A paused or stale queue cannot authorize hosted overflow. If a build has
+just started, the responder waits for a fresh sample before it can report room.
+Until then it returns unknown.
 It cannot check whether the Actions runner is online, reserve a slot, validate
 toolchains or predict disk usage. Configure only compatible, trusted runners.
 The SSH query includes no source, command arguments from the build or run ID.

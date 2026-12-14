@@ -1332,7 +1332,7 @@ def cmd_overflow(args) -> int:
     from .overflow import valid_run
 
     if args.capacity:
-        print(json.dumps(peers.answer(sys.stdin.buffer.readline(peers.LIMIT + 1), request)))
+        print(json.dumps(peers.answer(peers.read_query(sys.stdin.fileno()), request)))
         return 0
 
     def unavailable():
@@ -1346,11 +1346,7 @@ def cmd_overflow(args) -> int:
                       or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"):
         print("local")
         return 0
-    try:
-        machines = peers.parse_peers(args.peer)
-    except ValueError as exc:
-        note(str(exc))
-        return unavailable()
+    machines = args.peer
 
     # The old, entirely local probe keeps its original wire format and output.
     legacy = args.dry_run and not machines and not args.hosted
@@ -2257,13 +2253,19 @@ def _main(argv=None) -> int:
     source.add_argument("directory")
     args = parser.parse_args(argv)
     if args.cmd == "overflow":
+        from . import peers
+        from .overflow import valid_capacity
+        try:
+            args.peer = peers.parse_peers(args.peer)
+        except ValueError as exc:
+            overflow.error(str(exc))
         if args.capacity and (args.peer or args.hosted):
             overflow.error("--capacity takes no routing options")
         if not args.peer and any(v is not None for v in (args.cores, args.memory_mib, args.identity)):
             overflow.error("--cores, --memory-mib and --identity require --peer")
         args.cores = 2 if args.cores is None else args.cores
         args.memory_mib = 4096 if args.memory_mib is None else args.memory_mib
-        if not (1 <= args.cores <= 65536 and 1 <= args.memory_mib <= 2**40):
+        if not valid_capacity(args.cores, args.memory_mib):
             overflow.error("invalid capacity requirements")
     handlers = {"submit": cmd_submit, "run": cmd_run, "status": cmd_status, "list": cmd_list, "wait": cmd_wait,
                 "logs": cmd_logs, "cancel": cmd_cancel, "priority": cmd_priority, "pause": cmd_pause, "resume": cmd_resume,

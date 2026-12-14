@@ -3,6 +3,8 @@
 import io
 import json
 import os
+import select
+import socket
 import subprocess
 import time
 from contextlib import redirect_stdout
@@ -150,7 +152,7 @@ class ChoiceTests(DaemonCase):
             self.assertEqual(self.invoke("--live", *self.options), "peer-lab")
             self.assertEqual(self.invoke("--live", *self.options), "local")
             self.assertEqual(check.call_count, 2)
-            host, payload, identity = check.call_args.args
+            host, payload, identity, _ = check.call_args.args
             self.assertIsNone(identity)
             self.assertEqual(host, "ci@lab.example")
             self.assertEqual(json.loads(payload), {"jsonrpc": "2.0", "id": 1, "method": "buildq.capacity.v1",
@@ -232,14 +234,22 @@ class ChoiceTests(DaemonCase):
         query = {"jsonrpc": "2.0", "id": 1, "method": peers.METHOD,
                  "params": dict(peers.PLATFORM, cores=2, memory_mib=4096)}
         line = (json.dumps(query) + "\n").encode()
+        with mock.patch.object(peers.platform, "system", return_value="Darwin"):
+            self.assertEqual(peers.answer(line, None)["result"], "unknown")
         for state in ("ready", "busy", "unknown"):
+            rx, tx = socket.socketpair()
+            self.addCleanup(rx.close)
+            self.addCleanup(tx.close)
+            tx.sendall(line)
             with mock.patch.object(peers.platform, "machine", return_value="x86_64"), \
                     mock.patch.object(peers.platform, "system", return_value="Linux"), \
                     mock.patch.object(peers, "runner_status", return_value=state), \
-                    mock.patch.object(sys, "stdin", buffer=io.BytesIO(line)):
+                    mock.patch.object(sys, "stdin", rx):
                 self.assertEqual(json.loads(self.invoke("--capacity")), {"jsonrpc": "2.0", "id": 1, "result": state})
         query["params"]["arch"] = "other"
         self.assertEqual(peers.answer(json.dumps(query).encode(), None)["result"], "unknown")
+        query["params"]["cores"] = 65537
+        self.assertEqual(peers.answer(json.dumps(query).encode(), None)["error"]["code"], -32602)
         query["params"]["cores"] = True
         for bad in (json.dumps(query).encode(), b"invalid", b"x" * 2048):
             self.assertIn("error", peers.answer(bad, None))
@@ -258,8 +268,35 @@ class PeerTests(unittest.TestCase):
         machines = peers.parse_peers(["a=one", "b=two"])
         for first, second, expected in (("ready", "ready", "peer-a"), ("unknown", "ready", "peer-b"),
                                         ("unknown", "busy", "local"), ("busy", "busy", "github")):
-            with mock.patch.object(peers, "check", side_effect=lambda host, data, identity: first if host == "one" else second):
+            with mock.patch.object(peers, "check", side_effect=lambda host, data, identity, cancel: first if host == "one" else second):
                 self.assertEqual(peers.choose(machines, "github", 1, 1024)[0], expected)
+
+    def test_cancel_remaining_checks_after_first_ready(self):
+        cancelled = []
+
+        def check(host, data, identity, cancel):
+            if host == "one":
+                return "ready"
+            cancelled.append(bool(select.select([cancel], [], [], 2)[0]))
+            return "unknown"
+
+        with mock.patch.object(peers, "check", side_effect=check):
+            result = peers.choose({"peer-a": "one", "peer-b": "two"}, "github", 1, 1024)
+        self.assertEqual(result, ("peer-a", False))
+        self.assertEqual(cancelled, [True])
+
+    def test_partial_line_deadline(self):
+        rx, tx = socket.socketpair()
+        with rx, tx, mock.patch.object(time, "monotonic", side_effect=[0, 1, 3]):
+            tx.sendall(b'{"jsonrpc":')
+            self.assertEqual(peers.read_query(rx.fileno()), b"")
+
+    def test_invalid_options_even_outside_actions(self):
+        for args in (["--live", "--peer", "A=one"], ["--capacity", "--hosted", "github"],
+                     ["--dry-run", "--cores", "1"], ["--live", "--peer", "a=host", "--cores", "65537"]):
+            with mock.patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit) as exc:
+                client.main(["overflow", *args])
+            self.assertEqual(exc.exception.code, 2)
 
     def test_reject_ambiguous_or_unsafe_peers(self):
         for entries in (["a=-host"], ["a=host foo"], ["a=host;cmd"], ["A=b"], ["a=b", "a=c"],
@@ -277,6 +314,7 @@ class PeerTests(unittest.TestCase):
                 self.assertEqual(argv[-3:], ["--", "lab", "buildq overflow --capacity"])
                 self.assertIn("-oStrictHostKeyChecking=yes", argv)
                 self.assertIn("-oIdentitiesOnly=yes", argv)
+                self.assertIn("-oUpdateHostKeys=no", argv)
                 self.assertEqual(argv[argv.index("-i") + 1], "/keys/peer")
                 return popen([sys.executable, "-c", "import sys;sys.stdin.read();sys.stdout.buffer.write("
                               + repr(data) + ")"], **kw)
