@@ -75,6 +75,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
         self.watchers: dict[str, set[Conn]] = collections.defaultdict(set)
         self.helpers: list[tuple[subprocess.Popen, float]] = []
         self.budget: dict = {}
+        self.peer_memory_stale = False
         self.stopping = False
         self.last_prune = -1e9
         self.last_rebalance = -1e9
@@ -1364,8 +1365,13 @@ class Daemon(GitHubMixin, SchedulerMixin):
         if (self.capacity_waits() or self.memory_blocked()
                 or self.at_job_limit(self.cfg.default_lane, len(running), lanes)
                 or room["free_mem"] - room["held_mem"] < memory_mib * common.MIB
-                or room["free_cores"] + room["shrinkable_cores"] - room["held_cores"] < cores
                 or self.machine.psi_cpu > self.cfg.cpu_psi_block):
+            return "busy"
+        # More reserved memory cannot undo a shortage above, but a resize
+        # can change how many cores a running build could give back.
+        if self.peer_memory_stale:
+            return "unknown"
+        if room["free_cores"] + room["shrinkable_cores"] - room["held_cores"] < cores:
             return "busy"
         # A local hold (e.g. disk or workspace) isn't evidence for renting capacity.
         return "unknown" if any(t.state == "queued" for t in self.tickets.values()) else "ready"

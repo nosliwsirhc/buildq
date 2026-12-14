@@ -784,6 +784,7 @@ class SchedulerMixin:
             "shrinkable_cores": shrinkable, "growth_reserved": growth, "ramp_reserved": round(ramping, 2),
             "running": len(running),
         }
+        self.peer_memory_stale = False
         count = len(running)
         per_lane = collections.Counter(t.lane for t in running)
         held_mem = held_cpu = 0.0
@@ -1166,6 +1167,7 @@ class SchedulerMixin:
         waiting = next((t for t in queued if t.reason_cat == "cpu" or t.held_for == "cores"), None)
         spare = cpu_cap - max(m.busy, m.busy_now) - ramping - (waiting.need if waiting else 0)
         free_mem = m.mem_available - sum(self.still_to_grow(t, now) for t in self.active()) - cfg.mem_floor
+        before_resize = free_mem
         changed = []
         idle_grown = 0  # cores handed out from measured idle ones this pass
         waiting_for_memory = any(t.reason_cat == "memory" for t in queued)
@@ -1227,6 +1229,10 @@ class SchedulerMixin:
                 changed += [t for t in (donor, ci) if t not in changed]
                 if ci.granted >= usual(ci):
                     break
+        # Both idle cores and transfers to CI can reserve memory after schedule()
+        # took its snapshot. Only a new snapshot can make it safe to offer again.
+        if free_mem < before_resize:
+            self.peer_memory_stale = True
         # Tokens: shrink first, then grow (a CI job's build first) only within what the shrinking gave
         # back. A build whose grant was cut gives its tokens back only as its jobs end, so tokens
         # moved to another build are issued as they come back, never before: the builds together

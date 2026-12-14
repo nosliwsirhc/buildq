@@ -80,6 +80,57 @@ class OverflowTests(unittest.TestCase):
 
 
 class CapacityTests(DaemonCase):
+    def check_resize(self, *, transfer=False, scale=True, mem_cores=2):
+        # A two-core build needs 2 GiB. At eight cores it can reserve 6 GiB
+        # more, leaving only 2 GiB of the 8 GiB available at the last sample.
+        d, m = self.daemon, self.machine
+        d.cfg.scale_mem_with_cores = "always" if scale else "never"
+        grows = scale and mem_cores < 8
+        if transfer:
+            donor = self.submit()
+            donor.elastic, donor.cores_now = True, float(donor.granted)
+        m.busy = m.busy_now = m.ncpu - 2
+        t = self.submit(("cargo", "test"), env={"GITHUB_ACTIONS": "true", "RUNNER_NAME": "ci"} if transfer else {})
+        self.assertEqual(t.granted, 2)
+        t.elastic, t.cores_now, t.want = True, 2.0, 8
+        t.mem_cores, t.mem_base, t.est_mem = mem_cores, 2 * GIB, 2 * GIB
+        m.busy = m.busy_now = m.ncpu if transfer else m.ncpu - 6
+        m.mem_available = d.cfg.mem_floor + sum(job.est_mem for job in d.active()) + 8 * GIB
+        d.schedule(self.now + 120)
+        d.overflow.observe(100, 0)
+        self.assertEqual(d.peer_capacity(100, 1, 4096), "ready")
+        self.assertEqual(d.peer_capacity(100, 1, 16384), "busy")
+
+        d.rebalance(self.now + 120)
+        if transfer:
+            self.assertEqual(donor.granted, 2)
+        self.assertEqual(t.granted, 8)
+        self.assertEqual(t.est_mem, (8 if grows else 2) * GIB)
+        self.assertEqual(d.peer_capacity(100, 1, 4096), "unknown" if grows else "ready")
+        self.assertEqual(d.peer_capacity(100, 1, 16384), "busy")
+        self.assertEqual(d.peer_capacity(100, 1, 1024), "unknown" if grows else "ready")
+        d.rebalance(self.now + 120)  # A no-op pass cannot refresh a stale budget.
+        self.assertEqual(d.peer_capacity(100, 1, 4096), "unknown" if grows else "ready")
+        d.schedule(self.now + 121)
+        self.assertEqual(d.budget["free_mem"], (2 if grows else 8) * GIB)
+        self.assertEqual(d.peer_capacity(101, 1, 4096), "busy" if grows else "ready")
+        self.assertEqual(d.peer_capacity(101, 1, 1024), "ready")
+
+    def test_peer_waits_for_fresh_budget_after_idle_core_growth(self):
+        self.check_resize()
+
+    def test_peer_waits_for_fresh_budget_after_transfer_to_ci(self):
+        self.check_resize(transfer=True)
+
+    def test_peer_stays_eligible_when_more_cores_cost_no_memory(self):
+        self.check_resize(scale=False)
+
+    def test_peer_stays_eligible_when_a_transfer_costs_no_memory(self):
+        self.check_resize(transfer=True, scale=False)
+
+    def test_peer_stays_eligible_when_estimate_already_covers_eight_cores(self):
+        self.check_resize(mem_cores=8)
+
     def test_expired_probe_cannot_consume_an_offer(self):
         conn = mock.Mock()
         for deadline in (0, None, True, float("inf"), float("nan")):
