@@ -107,13 +107,15 @@ data, cancels a job or changes scheduling. No Blacksmith account or token is nee
   builds and a job limit that coincides with a shortage. A job limit alone, disk or
   workspace wait, paused queue or busy machine with no backlog doesn't qualify.
 - It prints `would use Blacksmith` at most once every five minutes across the daemon.
-  While on, it still requires two such waits at the time of the probe. Other probes print
+  While on, it still requires two such waits at the time of the probe. A brief dip
+  below two does not restart the three-minute timer. Other probes print
   `local` or `local (cooldown)`.
 - Five minutes with no CPU or memory waits turns the trial off. It stays off for at
   least five minutes. A sampling gap over five seconds clears pressure history
   and turns an active trial off for the same five-minute minimum.
-  A daemon restart starts fresh. If the daemon is unreachable or too old, the command
-  exits 75. Keep the original local runner in every case.
+  A daemon restart starts fresh. The command exits 75 if the daemon is unreachable,
+  too old, misses the three-second request deadline or gives no usable answer.
+  Keep the original local runner in every case.
 
 Each switch and probe goes to the daemon log with the numeric Actions run ID when
 available. See the mode in `buildq top` and the last probe on wide screens, or both

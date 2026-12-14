@@ -800,6 +800,7 @@ class SchedulerMixin:
             why = self.paused.get("reason") or "no reason given"
             for t in self.queue(now):
                 t.held, t.short_by, t.held_for, t.behind = False, 0.0, None, 0
+                t.limit_short = False
                 t.reason_cat, t.reason = "paused", f"the queue is paused ({why}); `buildq resume` starts it again"
             self.budget.update(held_mem=0, held_cores=0)
             return
@@ -813,6 +814,7 @@ class SchedulerMixin:
             t.held = False
             t.short_by = 0.0
             t.held_for = None
+            t.limit_short = False
             t.behind = 0
             t.wait_key = ""
             reason, holds = None, True

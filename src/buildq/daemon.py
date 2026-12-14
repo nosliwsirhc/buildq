@@ -1930,8 +1930,8 @@ class Daemon(GitHubMixin, SchedulerMixin):
             self.resume(now)
             conn.send({"type": "paused", "paused": None})
         elif op == "overflow_trial":
-            deadline, current = msg.get("deadline"), time.monotonic()
-            if not isinstance(deadline, (int, float)) or not current < deadline:
+            deadline, current = common.sane_count(msg.get("deadline")), time.monotonic()
+            if deadline is None or current >= deadline:
                 conn.send({"type": "error", "error": "expired overflow trial request"})
                 return
             decision = self.overflow.probe(current, self.capacity_waits(), msg.get("run"))

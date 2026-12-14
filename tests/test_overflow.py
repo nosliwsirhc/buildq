@@ -75,9 +75,10 @@ class OverflowTests(unittest.TestCase):
 class CapacityTests(DaemonCase):
     def test_expired_probe_cannot_consume_an_offer(self):
         conn = mock.Mock()
-        self.daemon.handle_message({"op": "overflow_trial", "deadline": 0}, conn, self.now)
-        self.assertEqual(conn.send.call_args.args[0]["type"], "error")
-        self.assertIsNone(self.daemon.overflow.last)
+        for deadline in (0, None, True, float("inf"), float("nan")):
+            self.daemon.handle_message({"op": "overflow_trial", "deadline": deadline}, conn, self.now)
+            self.assertEqual(conn.send.call_args.args[0]["type"], "error")
+            self.assertIsNone(self.daemon.overflow.last)
 
     def test_max_jobs_counts_only_with_a_resource_shortage(self):
         self.daemon.cfg.max_jobs = 1
@@ -107,7 +108,6 @@ class CapacityTests(DaemonCase):
         for reason in ("disk", "workspace", "held", "paused", "max-jobs", "restart", ""):
             t.reason_cat = reason
             self.assertEqual(self.daemon.capacity_waits(), 0, reason)
-        t.reason_cat = "memory"
         t.reason_cat = "held"
         for t.held_for in ("memory", "cores"):
             self.assertEqual(self.daemon.capacity_waits(), 1)
