@@ -24,7 +24,7 @@ class OverflowTrial:
         self.sampled = None
         self.busy_since = None
         self.empty_since = None
-        self.local_until = self.next_offer = self.next_live = 0.0
+        self.local_until = self.next_legacy = self.next_offer = self.next_live = 0.0
         self.last = self.last_live = None
 
     def _expire(self, now: float) -> None:
@@ -60,14 +60,14 @@ class OverflowTrial:
         common.log(f"overflow dry run {'on' if active else 'off'} ({reason})")
 
     def decide(self, now: float, waiting: int, run, live: bool, candidate: str | None,
-               unknown: bool = False) -> str | None:
+               unknown: bool = False, *, legacy: bool = False) -> str | None:
         """None asks the client to check peers. Only the final decision spends an offer."""
         self._expire(now)
         reason = ""
         choice = "local"
         if not self.active or waiting < 2:
             reason = "no sustained backlog"
-        elif now < (self.next_live if live else self.next_offer):
+        elif now < (self.next_live if live else self.next_legacy if legacy else self.next_offer):
             reason = "cooldown"
         elif candidate is None:
             return None
@@ -77,6 +77,8 @@ class OverflowTrial:
             choice = candidate
             if live:
                 self.next_live = now + 300
+            elif legacy:
+                self.next_legacy = now + 300
             else:
                 self.next_offer = now + 300
 
@@ -98,5 +100,5 @@ class OverflowTrial:
 
     def probe(self, now: float, waiting: int, run=None) -> str:
         # Original local-only interface, including its exact output for existing consumers.
-        self.decide(now, waiting, run, False, "blacksmith")
+        self.decide(now, waiting, run, False, "blacksmith", legacy=True)
         return self.last

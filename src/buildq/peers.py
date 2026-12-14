@@ -7,11 +7,11 @@ import json
 import os
 import platform
 import re
-import select
-import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+from . import machine
+from .child import command_output
 from .overflow import valid_target
 
 METHOD = "buildq.capacity.v1"
@@ -29,6 +29,26 @@ def parse_peers(entries: list[str]) -> dict[str, str]:
             raise ValueError("expected up to four distinct --peer name=[user@]hostname entries")
         peers[key] = host
     return peers
+
+
+def runner_status() -> str:
+    """One dedicated runner account. A local process check cannot prove connectivity."""
+    listeners = workers = 0
+    try:
+        for pid in machine.own_pids():
+            try:
+                name = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+            except OSError:
+                continue
+            if name == "Runner.Listener":
+                listeners += 1
+            elif name == "Runner.Worker":
+                workers += 1
+    except OSError:
+        return "unknown"
+    if listeners != 1:
+        return "unknown"
+    return "busy" if workers else "ready"
 
 
 def answer(line: bytes, request) -> dict:
@@ -51,39 +71,29 @@ def answer(line: bytes, request) -> dict:
     status = "unknown"
     if (all(params[k] == v for k, v in PLATFORM.items()) and platform.system() == "Linux"
             and platform.machine() in ("x86_64", "amd64")):
+        state = runner_status()
+        if state == "unknown":
+            return dict(reply, result="unknown")
         result = request({"op": "overflow_capacity", "cores": params["cores"],
                           "memory_mib": params["memory_mib"], "deadline": time.monotonic() + 1},
                          timeout=1.2, connect_timeout=0.3)
         if isinstance(result, dict) and result.get("type") == "overflow_capacity":
             if result.get("status") in ("ready", "busy"):
-                status = result["status"]
+                status = "busy" if state == "busy" else result["status"]
     return dict(reply, result=status)
 
 
-def check(host: str, data: bytes) -> str:
+def check(host: str, data: bytes, identity: str | None = None) -> str:
     # A static remote command, pinned host keys and no inherited SSH config or forwards.
     argv = ["ssh", "-F", "none", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-            "-oClearAllForwardings=yes", "-oConnectTimeout=2", "--", host, "buildq overflow --capacity"]
-    deadline = time.monotonic() + 4
+            "-oClearAllForwardings=yes", "-oConnectTimeout=2"]
+    if identity:
+        argv.extend(["-i", identity, "-oIdentitiesOnly=yes"])
+    argv.extend(["--", host, "buildq overflow --capacity"])
+    buf = command_output(argv, time.monotonic() + 4, LIMIT, data=data)
+    if not buf:
+        return "unknown"
     try:
-        with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
-            try:
-                proc.stdin.write(data)
-                proc.stdin.close()
-                buf = bytearray()
-                while len(buf) <= LIMIT:
-                    left = deadline - time.monotonic()
-                    if left <= 0 or not select.select([proc.stdout], [], [], left)[0]:
-                        return "unknown"
-                    chunk = os.read(proc.stdout.fileno(), LIMIT + 1 - len(buf))
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-                if len(buf) > LIMIT or proc.wait(timeout=max(0, deadline - time.monotonic())):
-                    return "unknown"
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
         # Accept only the exact envelope, never a peer-supplied label or error text.
         if buf.endswith(b"\n") and buf.count(b"\n") == 1:
             reply = json.loads(buf.decode("utf-8"))
@@ -91,19 +101,20 @@ def check(host: str, data: bytes) -> str:
                     and reply.get("result") in ("ready", "busy")
                     and reply == {"jsonrpc": "2.0", "id": 1, "result": reply["result"]}):
                 return reply["result"]
-    except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired):
+    except (ValueError, RecursionError):
         pass
     return "unknown"
 
 
-def choose(peers: dict[str, str], hosted: str | None, cores: int, memory_mib: int) -> tuple[str, bool]:
+def choose(peers: dict[str, str], hosted: str | None, cores: int, memory_mib: int,
+           identity: str | None = None) -> tuple[str, bool]:
     """Use declared order, never response order. Uncertainty vetoes a rental."""
     if peers:
         query = {"jsonrpc": "2.0", "id": 1, "method": METHOD,
                  "params": dict(PLATFORM, cores=cores, memory_mib=memory_mib)}
         data = (json.dumps(query) + "\n").encode()
         with ThreadPoolExecutor(max_workers=len(peers)) as pool:
-            answers = {name: pool.submit(check, host, data) for name, host in peers.items()}
+            answers = {name: pool.submit(check, host, data, identity) for name, host in peers.items()}
         for name, future in answers.items():
             if future.result() == "ready":
                 return name, False

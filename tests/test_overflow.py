@@ -150,7 +150,8 @@ class ChoiceTests(DaemonCase):
             self.assertEqual(self.invoke("--live", *self.options), "peer-lab")
             self.assertEqual(self.invoke("--live", *self.options), "local")
             self.assertEqual(check.call_count, 2)
-            host, payload = check.call_args.args
+            host, payload, identity = check.call_args.args
+            self.assertIsNone(identity)
             self.assertEqual(host, "ci@lab.example")
             self.assertEqual(json.loads(payload), {"jsonrpc": "2.0", "id": 1, "method": "buildq.capacity.v1",
                              "params": {"os": "linux", "arch": "x64", "cores": 2, "memory_mib": 4096}})
@@ -198,24 +199,45 @@ class ChoiceTests(DaemonCase):
             self.assertEqual(self.invoke("--live", "--hosted", "blacksmith", code=75,
                                          request=lambda *a, **kw: reply), "local")
 
+    def test_trial_has_a_separate_allowance(self):
+        self.assertEqual(self.invoke("--dry-run", "--hosted", "github"), "would use GitHub")
+        self.assertEqual(self.invoke("--dry-run"), "would use Blacksmith")
+
     def test_peer_capacity_only_from_fresh_matching_budget(self):
+        self.waiting = 0
         self.daemon.schedule(self.now)
         now = time.monotonic()
         capacity = self.daemon.peer_capacity
         self.assertEqual(capacity(now, 2, 4096), "ready")
         self.assertEqual(capacity(now, 100, 4096), "busy")
         self.assertEqual(capacity(now, 2, 128 * 1024), "busy")
+        self.machine.psi_mem = self.daemon.cfg.mem_psi_block + 1
+        self.assertEqual(capacity(now, 2, 4096), "ready")  # high PSI without scarcity
+        self.machine.mem_available = 16 * GIB
+        self.daemon.schedule(self.now)
+        self.assertEqual(capacity(now, 2, 4096), "busy")
+        self.machine.psi_mem = 0
+        self.waiting = 1
+        self.assertEqual(capacity(now, 2, 4096), "busy")
+        self.waiting = 0
+        self.daemon.budget["held_mem"] = 4 * GIB
+        self.assertEqual(capacity(now, 2, 4096), "busy")
         self.assertEqual(capacity(now + 6, 2, 4096), "unknown")
         self.daemon.paused = {}
         self.assertEqual(capacity(now, 2, 4096), "unknown")
 
     def test_responder_discloses_only_readiness(self):
+        self.waiting = 0
         self.daemon.schedule(self.now)
         query = {"jsonrpc": "2.0", "id": 1, "method": peers.METHOD,
                  "params": dict(peers.PLATFORM, cores=2, memory_mib=4096)}
-        with mock.patch.object(peers.platform, "machine", return_value="x86_64"):
-            self.assertEqual(peers.answer(json.dumps(query).encode(), self.request),
-                             {"jsonrpc": "2.0", "id": 1, "result": "ready"})
+        line = (json.dumps(query) + "\n").encode()
+        for state in ("ready", "busy", "unknown"):
+            with mock.patch.object(peers.platform, "machine", return_value="x86_64"), \
+                    mock.patch.object(peers.platform, "system", return_value="Linux"), \
+                    mock.patch.object(peers, "runner_status", return_value=state), \
+                    mock.patch.object(sys, "stdin", buffer=io.BytesIO(line)):
+                self.assertEqual(json.loads(self.invoke("--capacity")), {"jsonrpc": "2.0", "id": 1, "result": state})
         query["params"]["arch"] = "other"
         self.assertEqual(peers.answer(json.dumps(query).encode(), None)["result"], "unknown")
         query["params"]["cores"] = True
@@ -224,11 +246,19 @@ class ChoiceTests(DaemonCase):
 
 
 class PeerTests(unittest.TestCase):
+    def test_listener_and_worker(self):
+        for names, state in (([], "unknown"), (["Runner.Listener"], "ready"),
+                             (["Runner.Listener", "Runner.Worker"], "busy"),
+                             (["Runner.Listener", "Runner.Listener"], "unknown")):
+            with mock.patch.object(peers.machine, "own_pids", return_value=range(len(names))), \
+                    mock.patch.object(os, "readlink", side_effect=names):
+                self.assertEqual(peers.runner_status(), state)
+
     def test_owned_order_and_unknown(self):
         machines = peers.parse_peers(["a=one", "b=two"])
         for first, second, expected in (("ready", "ready", "peer-a"), ("unknown", "ready", "peer-b"),
                                         ("unknown", "busy", "local"), ("busy", "busy", "github")):
-            with mock.patch.object(peers, "check", side_effect=lambda host, data: first if host == "one" else second):
+            with mock.patch.object(peers, "check", side_effect=lambda host, data, identity: first if host == "one" else second):
                 self.assertEqual(peers.choose(machines, "github", 1, 1024)[0], expected)
 
     def test_reject_ambiguous_or_unsafe_peers(self):
@@ -246,7 +276,9 @@ class PeerTests(unittest.TestCase):
             def fake(argv, **kw):
                 self.assertEqual(argv[-3:], ["--", "lab", "buildq overflow --capacity"])
                 self.assertIn("-oStrictHostKeyChecking=yes", argv)
+                self.assertIn("-oIdentitiesOnly=yes", argv)
+                self.assertEqual(argv[argv.index("-i") + 1], "/keys/peer")
                 return popen([sys.executable, "-c", "import sys;sys.stdin.read();sys.stdout.buffer.write("
                               + repr(data) + ")"], **kw)
             with mock.patch.object(subprocess, "Popen", side_effect=fake):
-                self.assertEqual(peers.check("lab", b"query\n"), expected)
+                self.assertEqual(peers.check("lab", b"query\n", "/keys/peer"), expected)

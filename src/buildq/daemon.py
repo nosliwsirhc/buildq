@@ -1356,14 +1356,16 @@ class Daemon(GitHubMixin, SchedulerMixin):
 
     def peer_capacity(self, now: float, cores: int, memory_mib: int) -> str:
         """Answer from a recent local sample. No ticket details leave this machine."""
-        sampled = self.overflow.sampled
+        sampled, room, running = self.overflow.sampled, self.budget, self.active()
         if (self.stopping or self.paused is not None or sampled is None or now - sampled > 5
-                or not self.budget or self.budget["running"] != len(self.active())):
+                or not room or room["running"] != len(running)):
             return "unknown"
-        cfg, m = self.cfg, self.machine
-        if (self.budget["free_cores"] < cores or self.budget["free_mem"] < memory_mib * common.MIB
-                or m.psi_cpu > cfg.cpu_psi_block or m.psi_mem > cfg.mem_psi_block
-                or self.budget["running"] >= cfg.max_jobs):
+        lanes = collections.Counter(t.lane for t in running)
+        if (self.capacity_waits() or self.memory_blocked()
+                or self.at_job_limit(self.cfg.default_lane, len(running), lanes)
+                or room["free_mem"] - room["held_mem"] < memory_mib * common.MIB
+                or room["free_cores"] + room["shrinkable_cores"] - room["held_cores"] < cores
+                or self.machine.psi_cpu > self.cfg.cpu_psi_block):
             return "busy"
         # A local hold (e.g. disk or workspace) isn't evidence for renting capacity.
         return "unknown" if any(t.state == "queued" for t in self.tickets.values()) else "ready"

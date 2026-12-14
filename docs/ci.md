@@ -142,8 +142,8 @@ The first ready peer in argument order wins. With no peers, or when every peer
 says busy, the explicitly selected hosted provider may take the job. A missing,
 incompatible or unclear answer blocks hosted use. A ready peer can still help.
 Omit `--hosted` to use only your own machines. The daemon checks the queue again
-after the replies. Dry runs and live choices have separate five-minute limits,
-each shared across all destinations. A local choice spends neither allowance.
+after the replies. The original no-target trial, targeted dry runs and live choices each have
+their own five-minute limit shared across destinations. A local choice spends neither allowance.
 
 ### Opt into live routing
 
@@ -200,7 +200,7 @@ replace the GitHub branch of the case with
 Only fixed, reviewed labels reach [runs-on](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts).
 GitHub sends the job, its permissions and any checked-out code to the chosen
 runner. If a runner becomes unavailable after selection, GitHub can leave the
-job queued. Buildq neither cancels nor resubmits it. If the selection job itself
+job queued [for up to 24 hours](https://docs.github.com/en/actions/reference/runners/self-hosted-runners). Buildq neither cancels nor resubmits it. If the selection job itself
 fails or cannot start, its dependent check cannot start either.
 
 ### Open capacity check over SSH
@@ -209,10 +209,11 @@ Use up to four `--peer name=[user@]host` arguments. Names start with a lowercase
 letter followed by up to 30 lowercase letters, digits or hyphens. Use a real
 LAN or tailnet DNS name or IPv4 address. The client uses OpenSSH on port 22
 with existing known host keys, batch mode, no forwarding and no SSH config
-files. Use a default key or a loaded agent key. On the peer make
+files. Prefer a dedicated key with `--identity "$HOME/.ssh/buildq_capacity"`
+for all listed peers. Otherwise SSH uses default keys or a loaded agent. On the peer make
 `buildq overflow --capacity` available on the noninteractive PATH, under the
-account running its local daemon. Prefer a restricted SSH key forced to that
-command by absolute path. No buildq port or GitHub token is required.
+account running its local daemon and one Actions runner. Restrict that key in
+`authorized_keys` with `restrict,command="/absolute/path/to/buildq overflow --capacity"` before the public key. No buildq port or GitHub token is required.
 
 Any program can implement this [JSON-RPC 2.0](https://www.jsonrpc.org/specification)
 profile. The method is specific to buildq. Read one UTF-8 line on stdin, write
@@ -229,7 +230,11 @@ integers, and this version supports Linux x64 only.
 Reply with exactly this envelope and `ready`, `busy` or `unknown`. Only report
 busy for a compatible machine with insufficient room. Errors, timeouts, other
 platforms and unexpected output mean unknown. No host can supply a runner label.
-Buildq checks its sampled CPU and memory budget, pressure, job limit and queue.
+The built-in responder expects one Linux Actions runner under its user. A missing
+or ambiguous Runner.Listener means unknown. A running Runner.Worker means busy
+when the queue sample is usable. Buildq checks the sampled CPU and memory budget,
+held resources, pressure, default lane job limit and queue. A resource backlog
+counts as busy. A paused or stale queue cannot authorize hosted overflow.
 It cannot check whether the Actions runner is online, reserve a slot, validate
 toolchains or predict disk usage. Configure only compatible, trusted runners.
 The SSH query includes no source, command arguments from the build or run ID.

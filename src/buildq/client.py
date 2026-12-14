@@ -25,6 +25,7 @@ import uuid
 
 from . import common, machine
 from .common import FINISHED, VERSION
+from .child import command_output, stream_command
 
 socket_path = common.default_socket
 state_dir = common.default_state_dir
@@ -627,32 +628,6 @@ SOURCE_BYTES = 64 << 20  # tracked changes plus untracked contents hashed at mos
 SOURCE_FILES = 20000  # untracked or ignored files looked at, at most
 
 
-def _find_prctl():
-    try:
-        import ctypes
-        return ctypes.CDLL(None, use_errno=True).prctl
-    except (ImportError, OSError, AttributeError):  # a Python without ctypes, a libc without prctl
-        return None
-
-
-PRCTL = _find_prctl()  # looked up once, here, not in each child
-
-
-def die_with(parent: int):
-    """For a child about to exec: be killed if `parent` dies (PR_SET_PDEATHSIG), so a git started for
-    a fingerprint never outlives a helper killed for taking too long; and if it died already, between
-    the fork and here, go at once."""
-    def setup() -> None:
-        if PRCTL is not None:
-            try:
-                PRCTL(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
-            except Exception:
-                pass
-        if os.getppid() != parent:
-            os._exit(1)
-    return setup
-
-
 class GitReader:
     """Runs git under one deadline: output is read as it comes (select, then os.read), and a git
     that overruns, or that the reader stops, is killed with its whole process group."""
@@ -669,56 +644,10 @@ class GitReader:
     def stream(self, where: str, args: list[str], on_chunk) -> bool:
         """Feed git's output to on_chunk as it arrives; False on an error, at the deadline, or when
         on_chunk returns False."""
-        if self.left() <= 0:
-            return False
-        try:
-            proc = subprocess.Popen([*self.BASE, "-C", where, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, env=self.env, start_new_session=True,
-                                    preexec_fn=die_with(os.getpid()))
-        except (OSError, subprocess.SubprocessError):
-            return False
-        fd, ok = proc.stdout.fileno(), True
-        try:
-            while True:
-                left = self.left()
-                if left <= 0 or not select.select([fd], [], [], left)[0]:
-                    ok = False
-                    break
-                chunk = os.read(fd, 1 << 16)
-                if not chunk:
-                    break
-                if on_chunk(chunk) is False:
-                    ok = False
-                    break
-        except OSError:
-            ok = False
-        finally:
-            proc.stdout.close()
-            if not ok:
-                self.kill(proc)
-            try:
-                proc.wait(max(0.1, self.left()))
-            except subprocess.TimeoutExpired:
-                self.kill(proc)
-                proc.wait()
-                ok = False
-        return ok and proc.returncode == 0
-
-    @staticmethod
-    def kill(proc) -> None:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
+        return stream_command([*self.BASE, "-C", where, *args], self.deadline, on_chunk, env=self.env)
 
     def output(self, where: str, args: list[str], limit: int = 1 << 20) -> bytes | None:
-        parts, size = [], [0]
-
-        def take(chunk):
-            size[0] += len(chunk)
-            parts.append(chunk)
-            return size[0] <= limit
-        return b"".join(parts) if self.stream(where, args, take) else None
+        return command_output([*self.BASE, "-C", where, *args], self.deadline, limit, env=self.env)
 
     def names(self, where: str, args: list[str], cap: int = SOURCE_FILES) -> list[bytes] | None:
         """NUL-separated names from `git ls-files -z ...`, giving up past `cap` of them."""
@@ -1426,8 +1355,10 @@ def cmd_overflow(args) -> int:
     # The old, entirely local probe keeps its original wire format and output.
     legacy = args.dry_run and not machines and not args.hosted
     op = "overflow_trial" if legacy else "overflow_choice"
-    msg = {"op": op, "run": run, "live": args.live}
-    if not machines:
+    msg = {"op": op, "run": run}
+    if not legacy:
+        msg["live"] = args.live
+    if not legacy and not machines:
         msg["candidate"] = args.hosted or "local"
 
     def ask():
@@ -1439,7 +1370,8 @@ def cmd_overflow(args) -> int:
         return unavailable()
     if not legacy and machines:
         if reply.get("choice", "") is None:
-            msg["candidate"], msg["unknown"] = peers.choose(machines, args.hosted, args.cores, args.memory_mib)
+            msg["candidate"], msg["unknown"] = peers.choose(
+                machines, args.hosted, args.cores, args.memory_mib, args.identity)
             reply = ask()
         elif reply.get("choice") != "local":
             return unavailable()
@@ -2272,14 +2204,15 @@ def _main(argv=None) -> int:
     overflow = sub.add_parser("overflow", help="choose a runner for one portable GitHub Actions job",
                               allow_abbrev=False)
     mode = overflow.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--dry-run", action="store_true", help="simulate placement only (default target Blacksmith)")
+    mode.add_argument("--dry-run", action="store_true", help="simulate placement only (Blacksmith if no targets given)")
     mode.add_argument("--live", action="store_true", help="print a routing key for a trusted Actions workflow")
     mode.add_argument("--capacity", action="store_true", help="answer one SSH capacity query on standard input")
     overflow.add_argument("--hosted", choices=("github", "blacksmith"), help="allow this hosted fallback")
     overflow.add_argument("--peer", action="append", default=[], metavar="NAME=HOST",
                           help="ask an owned Linux x64 runner over SSH (up to four, in order)")
-    overflow.add_argument("--cores", type=int, default=2, help="cores needed on a peer (default 2)")
-    overflow.add_argument("--memory-mib", type=int, default=4096, help="memory needed on a peer (default 4096 MiB)")
+    overflow.add_argument("--identity", help="dedicated SSH private key path for the named peers")
+    overflow.add_argument("--cores", type=int, help="cores needed on a peer (default 2)")
+    overflow.add_argument("--memory-mib", type=int, help="memory needed on a peer (default 4096 MiB)")
     pause = sub.add_parser("pause", help="start nothing new until `buildq resume`; running builds carry on")
     pause.add_argument("reason", nargs="*", help="why, for everyone who sees the queue waiting")
     sub.add_parser("resume", help="start queued builds again")
@@ -2323,8 +2256,15 @@ def _main(argv=None) -> int:
     source = sub.add_parser("source", help=argparse.SUPPRESS)
     source.add_argument("directory")
     args = parser.parse_args(argv)
-    if args.cmd == "overflow" and not (1 <= args.cores <= 65536 and 1 <= args.memory_mib <= 2**40):
-        overflow.error("invalid capacity requirements")
+    if args.cmd == "overflow":
+        if args.capacity and (args.peer or args.hosted):
+            overflow.error("--capacity takes no routing options")
+        if not args.peer and any(v is not None for v in (args.cores, args.memory_mib, args.identity)):
+            overflow.error("--cores, --memory-mib and --identity require --peer")
+        args.cores = 2 if args.cores is None else args.cores
+        args.memory_mib = 4096 if args.memory_mib is None else args.memory_mib
+        if not (1 <= args.cores <= 65536 and 1 <= args.memory_mib <= 2**40):
+            overflow.error("invalid capacity requirements")
     handlers = {"submit": cmd_submit, "run": cmd_run, "status": cmd_status, "list": cmd_list, "wait": cmd_wait,
                 "logs": cmd_logs, "cancel": cmd_cancel, "priority": cmd_priority, "pause": cmd_pause, "resume": cmd_resume,
                 "overflow": cmd_overflow, "report": cmd_report, "help": cmd_help, "daemon": cmd_daemon, "ping": cmd_ping,
