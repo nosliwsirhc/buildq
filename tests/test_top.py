@@ -125,6 +125,9 @@ class Top(unittest.TestCase):
         snap["overview"]["overflow_trial"] = {"active": False, "last": "would use Blacksmith"}
         lines, _ = self.draw(snap)
         self.assertIn("Overflow trial off  last: would use Blacksmith", lines[0][0])
+        snap["overview"]["overflow_trial"]["last_live"] = "peer-office"
+        lines, _ = self.draw(snap)
+        self.assertIn("live choice: peer-office  last: would use Blacksmith", lines[0][0])
         lines, _ = self.draw(snap, width=80)
         self.assertIn("20.0 of 32 busy", lines[0][0])
         self.assertIn("Trial off", lines[-1][0])

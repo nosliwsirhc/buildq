@@ -32,7 +32,7 @@ from .github import GitHubMixin
 from .history import History
 from .machine import Machine, T3_THREAD_VAR, user_manager_cgroup
 from .metrics import Metrics, WAIT_COLUMN, WAIT_COLUMNS
-from .overflow import OverflowTrial
+from .overflow import OverflowTrial, valid_run, valid_target
 from .runners import CgroupRunner, DirectRunner, Jobserver, SystemdRunner
 from .scheduler import SchedulerMixin
 from .ticket import Conn, Ticket
@@ -1354,6 +1354,20 @@ class Daemon(GitHubMixin, SchedulerMixin):
                         or (t.reason_cat == "held" and t.held_for in ("memory", "cores"))
                         or (t.reason_cat == "max-jobs" and t.limit_short)))
 
+    def peer_capacity(self, now: float, cores: int, memory_mib: int) -> str:
+        """Answer from a recent local sample. No ticket details leave this machine."""
+        sampled = self.overflow.sampled
+        if (self.stopping or self.paused is not None or sampled is None or now - sampled > 5
+                or not self.budget or self.budget["running"] != len(self.active())):
+            return "unknown"
+        cfg, m = self.cfg, self.machine
+        if (self.budget["free_cores"] < cores or self.budget["free_mem"] < memory_mib * common.MIB
+                or m.psi_cpu > cfg.cpu_psi_block or m.psi_mem > cfg.mem_psi_block
+                or self.budget["running"] >= cfg.max_jobs):
+            return "busy"
+        # A local hold (e.g. disk or workspace) isn't evidence for renting capacity.
+        return "unknown" if any(t.state == "queued" for t in self.tickets.values()) else "ready"
+
     def observe_metrics(self, now: float) -> None:
         """This tick's numbers, added to the minute the analytics file will get."""
         if not self.cfg.metrics:
@@ -1577,8 +1591,10 @@ class Daemon(GitHubMixin, SchedulerMixin):
             "queued": [self.ticket_row(t, now, i) for i, t in enumerate(queue)],
             "recent": [self.ticket_row(t, now) for t in reversed(recent)],
         }
-        if self.overflow.active or self.overflow.last is not None:
+        if self.overflow.active or self.overflow.last is not None or self.overflow.last_live is not None:
             out["overflow_trial"] = {"active": self.overflow.active, "last": self.overflow.last}
+            if self.overflow.last_live is not None:
+                out["overflow_trial"]["last_live"] = self.overflow.last_live
         if self.cfg.github_status:
             out["github_status"] = self.github_status_summary()
         if self.tick_ms:
@@ -1929,13 +1945,29 @@ class Daemon(GitHubMixin, SchedulerMixin):
         elif op == "resume":
             self.resume(now)
             conn.send({"type": "paused", "paused": None})
-        elif op == "overflow_trial":
+        elif op in ("overflow_trial", "overflow_choice", "overflow_capacity"):
             deadline, current = common.sane_count(msg.get("deadline")), time.monotonic()
             if deadline is None or current >= deadline:
                 conn.send({"type": "error", "error": "expired overflow trial request"})
                 return
-            decision = self.overflow.probe(current, self.capacity_waits(), msg.get("run"))
-            conn.send({"type": "overflow_trial", "decision": decision})
+            if op == "overflow_capacity":
+                cores, memory = msg.get("cores"), msg.get("memory_mib")
+                if type(cores) is not int or type(memory) is not int or min(cores, memory) < 1:
+                    conn.send({"type": "error", "error": "invalid capacity request"})
+                    return
+                conn.send({"type": op, "status": self.peer_capacity(current, cores, memory)})
+            elif op == "overflow_choice":
+                candidate, live, run = msg.get("candidate"), msg.get("live"), msg.get("run")
+                if (type(live) is not bool or (live and not valid_run(run))
+                        or (candidate is not None and not valid_target(candidate))):
+                    conn.send({"type": "error", "error": "invalid overflow choice"})
+                    return
+                choice = self.overflow.decide(current, self.capacity_waits(), run, live, candidate,
+                                              msg.get("unknown") is True)
+                conn.send({"type": op, "choice": choice, "decision": choice if live else self.overflow.last})
+            else:
+                decision = self.overflow.probe(current, self.capacity_waits(), msg.get("run"))
+                conn.send({"type": op, "decision": decision})
         elif op == "retry_statuses":
             repo = msg.get("repo")
             repo = str(repo) if isinstance(repo, str) and repo else None

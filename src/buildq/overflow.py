@@ -1,9 +1,19 @@
 # SPDX-License-Identifier: MIT
-"""Observe queue pressure for a CI dry run. No runner selection or network access."""
+"""A local pressure gate for new CI jobs. The daemon never contacts runners."""
 
 from __future__ import annotations
 
+import re
+
 from . import common
+
+
+def valid_run(run) -> bool:
+    return isinstance(run, str) and len(run) <= 20 and run.isascii() and run.isdecimal()
+
+
+def valid_target(name) -> bool:
+    return isinstance(name, str) and re.fullmatch(r"local|github|blacksmith|peer-[a-z][a-z0-9-]{0,30}", name) is not None
 
 
 class OverflowTrial:
@@ -14,8 +24,8 @@ class OverflowTrial:
         self.sampled = None
         self.busy_since = None
         self.empty_since = None
-        self.local_until = self.next_offer = 0.0
-        self.last = None
+        self.local_until = self.next_offer = self.next_live = 0.0
+        self.last = self.last_live = None
 
     def _expire(self, now: float) -> None:
         # The daemon samples once a second. Don't count a stalled ticker as sustained load.
@@ -49,18 +59,44 @@ class OverflowTrial:
             self.local_until = now + 300
         common.log(f"overflow dry run {'on' if active else 'off'} ({reason})")
 
-    def probe(self, now: float, waiting: int, run=None) -> str:
-        # Recheck the live queue even between ticks. A single wait never justifies a rental.
-        self._expire(now)  # only a scheduler tick can refresh the sample
+    def decide(self, now: float, waiting: int, run, live: bool, candidate: str | None,
+               unknown: bool = False) -> str | None:
+        """None asks the client to check peers. Only the final decision spends an offer."""
+        self._expire(now)
+        reason = ""
+        choice = "local"
         if not self.active or waiting < 2:
-            decision = "local"
-        elif now < self.next_offer:
-            decision = "local (cooldown)"
+            reason = "no sustained backlog"
+        elif now < (self.next_live if live else self.next_offer):
+            reason = "cooldown"
+        elif candidate is None:
+            return None
+        elif candidate == "local":
+            reason = "unknown capacity" if unknown else "no available destination"
         else:
-            self.next_offer = now + 300
-            decision = "would use Blacksmith"
-        self.last = decision
-        source = (f"Actions run {run}" if isinstance(run, str) and len(run) <= 20
-                  and run.isascii() and run.isdecimal() else "manual")
-        common.log(f"overflow dry run ({source}): {decision} ({waiting} CPU or memory waits); staying local")
-        return decision
+            choice = candidate
+            if live:
+                self.next_live = now + 300
+            else:
+                self.next_offer = now + 300
+
+        source = f"Actions run {run}" if valid_run(run) else "manual"
+        why = f", {reason}" if reason else ""
+        if live:
+            self.last_live = choice
+            decision = choice
+        else:
+            name = {"github": "GitHub", "blacksmith": "Blacksmith"}.get(choice, choice)
+            decision = "local (cooldown)" if reason == "cooldown" else "local"
+            if choice != "local":
+                decision = f"would use {name}"
+            self.last = decision
+        mode = "live choice" if live else "dry run"
+        common.log(f"overflow {mode} ({source}): {decision} ({waiting} CPU or memory waits{why})"
+                   + ("" if live else "; staying local"))
+        return choice
+
+    def probe(self, now: float, waiting: int, run=None) -> str:
+        # Original local-only interface, including its exact output for existing consumers.
+        self.decide(now, waiting, run, False, "blacksmith")
+        return self.last

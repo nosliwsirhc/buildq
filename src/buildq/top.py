@@ -1387,6 +1387,8 @@ def render_screen(snap: dict, width: int, height: int, *, view: str = "main", se
                   + (f"room {client.fmt_size(room)}" if room >= 0 else f"over by {client.fmt_size(-room)}"), "")]
     if trial and wide and top_h:
         head += [("  Overflow trial " + ("ON" if trial["active"] else "off"), "warn" if trial["active"] else "dim")]
+        if trial.get("last_live"):
+            head += [(f"  live choice: {trial['last_live']}", "")]
         if trial.get("last"):
             head += [(f"  last: {trial['last']}", "")]
     c.spans(0, 0, head, width)

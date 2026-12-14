@@ -9,6 +9,7 @@ buildq submit [OPTIONS] [--] COMMAND [ARGS...]   # queue a build; prints its tic
 buildq run    [OPTIONS] [--] COMMAND [ARGS...]   # queue it, stream its output, exit with its code
 buildq status [TICKET...] [--json]               # a ticket in detail, or the queue and the machine
 buildq overflow --dry-run                        # simulate one CI job placement and stay local
+buildq overflow --live --hosted github          # opt into a routing key for a trusted Actions job
 buildq list   [--all] [--json]                   # every ticket: queued, running, recently finished
 buildq wait   TICKET [--timeout DURATION]        # block until it finishes; exit with its code
 buildq logs   TICKET [--follow] [--tail N]       # its output
@@ -59,6 +60,7 @@ itself exits 2 for a refused request, 75 when the daemon can't be reached (`subm
 
 [The overflow trial](ci.md#simulate-overflow-for-a-new-ci-job) exits 75 if the daemon is
 unreachable, too old, late for the three-second deadline or gives no usable answer.
+See [runner choices](ci.md#choose-a-runner-for-a-portable-linux-check) for named peers, SSH capacity checks and opt-in live routing.
 
 ## The same source, the same build
 
