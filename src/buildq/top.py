@@ -1377,6 +1377,7 @@ def render_screen(snap: dict, width: int, height: int, *, view: str = "main", se
     state = ("daemon not answering" if ov is None else
              f"PAUSED: {(ov.get('paused') or {}).get('reason') or ''}" if ov.get("paused") else f"buildqd {ov.get('version', '')}")
     head = [("buildq top", "title"), (f"  {stamp}  ", ""), (state, "bad" if ov is None or ov.get("paused") else "dim")]
+    trial = (ov or {}).get("overflow_trial")
     if not (wide and top_h) and m.get("busy") is not None:
         cores = m.get("cores") or 1
         head += [(f"   CPU {bar(m['busy'] / cores, 10)} {m['busy']:.1f} of {cores} busy", level(m["busy"] / cores))]
@@ -1384,6 +1385,10 @@ def render_screen(snap: dict, width: int, height: int, *, view: str = "main", se
         room = ((ov or {}).get("budget") or {}).get("free_mem") or 0
         head += [(f"   MEM {client.fmt_size(m['mem_total'] - (m.get('mem_available') or 0))} used {sep} "
                   + (f"room {client.fmt_size(room)}" if room >= 0 else f"over by {client.fmt_size(-room)}"), "")]
+    if trial and wide and top_h:
+        head += [("  Overflow trial " + ("ON" if trial["active"] else "off"), "warn" if trial["active"] else "dim")]
+        if trial.get("last"):
+            head += [(f"  last: {trial['last']}", "")]
     c.spans(0, 0, head, width)
     if width < 50 or height < 12:
         c.put(1, 0, f"buildq top needs at least 50x12 (this is {width}x{height})", "warn")
@@ -1416,6 +1421,8 @@ def render_screen(snap: dict, width: int, height: int, *, view: str = "main", se
     age = max(0.0, time.time() - (answered_at if answered_at is not None else now))
     when = f"updated {client.fmt_age(age)} ago" if age >= 1 else "updated now"
     items = ["q quit", "? help", "t timeline", "up/down select", "enter detail", f"s sort ({sort})", "l log"]
+    if trial and not (wide and top_h):
+        items.insert(0, "Trial " + ("ON" if trial["active"] else "off"))
     while len(items) > 2 and len(f" {sep} ".join(items)) > width - len(when) - 3:
         items.pop()
     keys = f" {sep} ".join(items)

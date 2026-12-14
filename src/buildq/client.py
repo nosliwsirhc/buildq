@@ -1398,6 +1398,18 @@ def cmd_list(args) -> int:
     return 0
 
 
+def cmd_overflow(args) -> int:
+    # One local clock. Give the daemon a shorter deadline than the reply timeout so
+    # an old request buffered behind a stalled tick cannot use up the next offer.
+    reply = request({"op": "overflow_trial", "run": os.environ.get("GITHUB_RUN_ID"),
+                     "deadline": time.monotonic() + 3}, timeout=3.5, connect_timeout=1)
+    if not isinstance(reply, dict) or reply.get("type") != "overflow_trial" or not isinstance(reply.get("decision"), str):
+        note("overflow dry run unavailable; staying local")
+        return 75
+    print(reply["decision"])
+    return 0
+
+
 def cmd_pause(args) -> int:
     reply = request({"op": "pause", "reason": " ".join(args.reason) or None})
     if reply is None:
@@ -2215,6 +2227,8 @@ def _main(argv=None) -> int:
     prio_mode.add_argument("--after", metavar="TICKET", help="move immediately after another queued build")
     prio.add_argument("priority", nargs="?", type=int, help="new priority (-1000..1000); higher runs first")
     prio.add_argument("--json", action="store_true")
+    overflow = sub.add_parser("overflow", help="record one hypothetical CI placement; always stay local")
+    overflow.add_argument("--dry-run", required=True, action="store_true", help="simulate one eligible job")
     pause = sub.add_parser("pause", help="start nothing new until `buildq resume`; running builds carry on")
     pause.add_argument("reason", nargs="*", help="why, for everyone who sees the queue waiting")
     sub.add_parser("resume", help="start queued builds again")
@@ -2260,7 +2274,7 @@ def _main(argv=None) -> int:
     args = parser.parse_args(argv)
     handlers = {"submit": cmd_submit, "run": cmd_run, "status": cmd_status, "list": cmd_list, "wait": cmd_wait,
                 "logs": cmd_logs, "cancel": cmd_cancel, "priority": cmd_priority, "pause": cmd_pause, "resume": cmd_resume,
-                "report": cmd_report, "help": cmd_help, "daemon": cmd_daemon, "ping": cmd_ping,
+                "overflow": cmd_overflow, "report": cmd_report, "help": cmd_help, "daemon": cmd_daemon, "ping": cmd_ping,
                 "update": _cmd_update, "source": cmd_source, "query": cmd_query, "top": _cmd_top}
     return handlers[args.cmd](args)
 

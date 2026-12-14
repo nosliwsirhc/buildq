@@ -94,3 +94,31 @@ lane rule can tell its runs apart; not after an option (`verify:push --reporter 
 (`npm run verify:push -- docs`), which keep only the script's name. Listing a script trusts that
 argument to be a public label, since it is kept in the history, and each label then starts with no
 history of its own: its first run is planned at the lane's default.
+
+## Simulate overflow for a new CI job
+
+Run `buildq overflow --dry-run` once in a local job that already decides which checks
+are needed, before GitHub queues a portable Linux check. The command records one
+hypothetical decision. All work stays local. It never changes runner labels, sends
+data, cancels a job or changes scheduling. No Blacksmith account or token is needed.
+
+- The trial turns on after at least two builds have been waiting for CPU or memory
+  for three continuous minutes. This includes CPU or memory reserved for earlier
+  builds and a job limit that coincides with a shortage. A job limit alone, disk or
+  workspace wait, paused queue or busy machine with no backlog doesn't qualify.
+- It prints `would use Blacksmith` at most once every five minutes across the daemon.
+  While on, it still requires two such waits at the time of the probe. A brief dip
+  below two does not restart the three-minute timer. Other probes print
+  `local` or `local (cooldown)`.
+- Five minutes with no CPU or memory waits turns the trial off. It stays off for at
+  least five minutes. A sampling gap over five seconds clears pressure history
+  and turns an active trial off for the same five-minute minimum.
+  A daemon restart starts fresh. The command exits 75 if the daemon is unreachable,
+  too old, misses the three-second request deadline or gives no usable answer.
+  Keep the original local runner in every case.
+
+Each switch and probe goes to the daemon log with the numeric Actions run ID when
+available. See the mode in `buildq top` and the last probe on wide screens, or both
+under `overflow_trial` in `buildq status --json` once active or probed.
+Reading either view never consumes a simulated offer. The queue sees only builds
+already submitted here. It cannot count jobs still waiting for a runner at GitHub.

@@ -800,6 +800,7 @@ class SchedulerMixin:
             why = self.paused.get("reason") or "no reason given"
             for t in self.queue(now):
                 t.held, t.short_by, t.held_for, t.behind = False, 0.0, None, 0
+                t.limit_short = False
                 t.reason_cat, t.reason = "paused", f"the queue is paused ({why}); `buildq resume` starts it again"
             self.budget.update(held_mem=0, held_cores=0)
             return
@@ -813,6 +814,7 @@ class SchedulerMixin:
             t.held = False
             t.short_by = 0.0
             t.held_for = None
+            t.limit_short = False
             t.behind = 0
             t.wait_key = ""
             reason, holds = None, True
@@ -867,6 +869,10 @@ class SchedulerMixin:
                 # is never kept waiting for a turn by slow ones; past those it shares the rest.
                 # A count limit alone never authorizes stopping another build.
                 lack = t.est_mem - (free_mem - hm)
+                # Only for the overflow trial. Leave the admission reason and short_by
+                # untouched: a job limit must never trigger CI preemption.
+                t.limit_short = lack > 0 or (count > 0 and lane.waits_for_cpu and (
+                    m.psi_cpu > cfg.cpu_psi_block or t.need > free_cpu + shrinkable - hc))
                 detail = f", also short of {common.fmt_size(lack)} of memory" if lack > 0 else ""
                 reason = ("max-jobs", f"{count} build{'s are' if count != 1 else ' is'} running, the most "
                                       f"allowed (max_jobs = {cfg.max_jobs}){detail}")
