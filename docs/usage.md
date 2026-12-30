@@ -243,7 +243,8 @@ by clicking Run in Xcode contributes to machine load but has no ticket. The dire
 runner can measure the build tree. A Simulator device runs outside it: when a process of
 the build names the device's ID on its command line (`simctl boot <id>`, `xcodebuild
 -destination id=<id>`) and the device booted after the build started, `buildq status`
-shows what the device uses, and that counts toward the memory held for the build. It
+shows what the device uses from two minutes after it booted, and that counts toward the
+memory held for the build. It
 never changes the build's peak or its later plans. Devices chosen by name, test clones and
 Xcode's own services only show up in overall usage.
 

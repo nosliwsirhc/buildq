@@ -666,6 +666,7 @@ def proc_tree_info(root_pid: int | None, root_start: int | None, job: str) -> di
 
 
 _SIMULATOR_ID = re.compile(r"/Devices/([0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12})/")
+SIMULATOR_SETTLE = 120  # seconds a device takes to boot and fill: until then its build's whole plan stays held
 _simulator_owner: dict[tuple[int, int], str] = {}  # (launchd_sim's pid, start) -> the build it belongs to
 
 
@@ -683,11 +684,13 @@ def _booted_simulators(stats: dict) -> dict[int, str]:
 
 
 def _simulator_memory(booted: dict[int, str], trees: dict[str, list[int]], starts: dict[str, int | None],
-                      stats: dict, children: dict) -> dict[str, int]:
+                      stats: dict, children: dict, now: float) -> dict[str, int]:
     """{job: memory of the Simulator devices that are its own}. A device is a build's when it booted
     after the build started and a process of the build names its ID on its command line (`simctl boot
     <id>`, `xcodebuild -destination id=<id>`). The environment doesn't count: a CI job's can name other
-    tests' devices. Once found, a device stays its build's until either ends."""
+    tests' devices. Once found, a device stays its build's until either ends.
+    It counts once it has been up for SIMULATOR_SETTLE: letting go of the plan while the device is still
+    filling would offer another build the room it is about to use."""
     current = {(pid, stats[pid][0]) for pid in booted}
     for key in [k for k, job in _simulator_owner.items() if k not in current or job not in trees]:
         del _simulator_owner[key]
@@ -705,7 +708,7 @@ def _simulator_memory(booted: dict[int, str], trees: dict[str, list[int]], start
     out: dict[str, int] = {}
     for pid in booted:
         job = _simulator_owner.get((pid, stats[pid][0]))
-        if job is None:
+        if job is None or now - stats[pid][0] / 1e6 < SIMULATOR_SETTLE:
             continue
         seen, todo = {pid}, [pid]
         while todo:
@@ -731,7 +734,7 @@ def proc_trees_snapshot(jobs: dict[str, tuple[int | None, int | None]]) -> dict[
              for job_id, (root_pid, root_start) in jobs.items()}
     simulators = _simulator_memory(_booted_simulators(stats), {job_id: tree for job_id, (tree, _) in trees.items()},
                                    {job_id: start for job_id, (_, start) in jobs.items()},
-                                   stats, children) if DARWIN else {}
+                                   stats, children, time.time()) if DARWIN else {}
     for job_id, (root_pid, _) in jobs.items():
         tree, sup_alive = trees[job_id]
         if not tree:

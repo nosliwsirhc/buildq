@@ -2305,7 +2305,7 @@ class SimulatorMemory(DaemonCase):
         super().setUp()
         machine._simulator_owner.clear()
         self.addCleanup(machine._simulator_owner.clear)
-        self.args = {}
+        self.args, self.at = {}, 1000.0
         # pid: (start, state, ppid): two builds (10 and 20) and two devices, each with a child
         self.stats = {10: (100, "S", 1), 11: (110, "S", 10), 20: (100, "S", 1), 21: (110, "S", 20),
                       50: (200, "S", 1), 51: (201, "S", 50), 60: (200, "S", 1), 61: (201, "S", 60)}
@@ -2318,11 +2318,18 @@ class SimulatorMemory(DaemonCase):
             children.setdefault(parent, []).append(pid)
         with mock.patch.object(machine, "proc_cmdline", side_effect=lambda pid: self.args.get(pid, [])), \
                 mock.patch.object(machine, "proc_memory", side_effect=lambda pid: (pid * GIB, 0)):
-            return machine._simulator_memory(self.booted, self.trees, self.starts, self.stats, children)
+            return machine._simulator_memory(self.booted, self.trees, self.starts, self.stats, children, self.at)
 
     def test_each_build_gets_the_device_it_names(self):
         self.args = {11: ["xcodebuild", "-destination", f"id={self.ONE}"], 21: ["simctl", "boot", self.TWO.lower()]}
         self.assertEqual(self.memory(), {"a": 101 * GIB, "b": 121 * GIB})
+
+    def test_a_device_counts_once_it_has_filled(self):
+        self.args = {11: ["simctl", "boot", self.ONE]}
+        self.at = 60.0
+        self.assertEqual(self.memory(), {})
+        self.args, self.at = {}, 121.0  # named while it booted: still a's
+        self.assertEqual(self.memory(), {"a": 101 * GIB})
 
     def test_a_device_nobody_names_is_nobodys(self):
         self.assertEqual(self.memory(), {})
