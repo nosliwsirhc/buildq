@@ -2,6 +2,7 @@
 
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -2347,6 +2348,23 @@ class SimulatorMemory(DaemonCase):
         self.names = {self.CLONED: "iPhone 18 Pro", self.OTHER: "iPhone 18 Pro"}
         self.assertEqual(self.memory(), {})
 
+    def test_a_retry_doesnt_inherit_the_device_of_the_attempt_before(self):
+        self.args = {11: ["simctl", "boot", self.ONE]}
+        self.assertEqual(self.memory(), {"a": 101 * GIB})
+        self.starts["a"] = 300  # stopped and started again under the same ID; the device stayed up
+        self.assertEqual(self.memory(), {})
+
+    def test_a_device_record_that_cant_be_read_has_no_name(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"HOME": home}):
+            self.assertIsNone(machine._device_name(self.ONE))  # no record
+            folder = os.path.join(home, "Library/Developer/CoreSimulator/Devices", self.ONE)
+            os.makedirs(folder)
+            for record, name in ((plistlib.dumps({"name": "CI phone"}), "CI phone"), (b"", None), (b"<plist><dict>", None),
+                                 (plistlib.dumps({"name": []}), None), (plistlib.dumps([]), None)):
+                with open(os.path.join(folder, "device.plist"), "wb") as f:
+                    f.write(record)
+                self.assertEqual(machine._device_name(self.ONE), name, record)
+
     def test_a_device_nobody_names_is_nobodys(self):
         self.assertEqual(self.memory(), {})
 
@@ -2380,13 +2398,6 @@ class SimulatorMemory(DaemonCase):
         self.assertEqual(self.daemon.still_to_grow(t, self.now), 5 * GIB - GIB // 2)
         t.sim_now = 14 * GIB
         self.assertEqual(self.daemon.still_to_grow(t, self.now), 0)
-
-    def test_what_a_build_gives_back_stays_within_its_plan(self):
-        t = self.running()
-        self.assertEqual(self.daemon.gives_back(t, self.now), 7 * GIB)
-        for used in (2, 14):
-            t.sim_now = used * GIB
-            self.assertEqual(self.daemon.gives_back(t, self.now), 7 * GIB)
 
     def test_a_device_never_changes_the_builds_own_peak(self):
         t = self.running(mem_peak=0)

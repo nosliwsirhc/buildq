@@ -512,7 +512,7 @@ class SchedulerMixin:
             # already cover the shortfall (e.g. a short CI step started just before this one), wait
             # for them rather than stopping a long-running build and throwing its work away.
             soon_free = sum(
-                self.gives_back(t, now)
+                t.mem_now + self.still_to_grow(t, now)
                 for t in running
                 if not t.flock and t.state == "running" and not t.frozen
                 and t.expected is not None and t.started is not None
@@ -530,7 +530,7 @@ class SchedulerMixin:
                       and t.requeues - t.ci_stops < 3
                       and not (spare and now - t.started - self.paused_for(t, now) >= spare)  # far along: spared
                       and not (protect and self.was_overdue(t))]  # its turn came first (#38)
-            gives = {t.id: self.gives_back(t, now) for t in builds}  # what admission sets aside
+            gives = {t.id: t.mem_now + self.still_to_grow(t, now) for t in builds}  # what admission sets aside
             newest = sorted(builds, key=lambda t: t.started, reverse=True)
             chosen = next(([t] for t in newest if gives[t.id] >= short), None)
             if chosen is None:
@@ -632,11 +632,6 @@ class SchedulerMixin:
         if hold is None or self.cfg.release_after_peak is not True or not t.released:  # ("shadow")
             return full
         return max(0, min(t.est_mem, hold) - t.mem_now - t.sim_now)
-
-    def gives_back(self, t: Ticket, now: float) -> int:
-        """The memory that comes free when a build ends: what it uses and what is held for it. A
-        Simulator device counts up to the build's plan (its footprint overstates what it frees)."""
-        return max(t.mem_now, min(t.mem_now + t.sim_now, t.est_mem)) + self.still_to_grow(t, now)
 
     def past_peak_hold(self, t: Ticket, now: float) -> int | None:
         """The memory to keep held for a build that is past its peak, or None. It is past its peak

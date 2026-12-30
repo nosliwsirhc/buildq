@@ -20,7 +20,6 @@ import subprocess
 import sys
 import threading
 import time
-from xml.parsers.expat import ExpatError
 
 from .common import DEVNULL, KIB, MIB, UID, thread_id
 
@@ -671,7 +670,8 @@ _DEVICE_ID = r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}"
 _DEVICE_PATH = re.compile(rf"/(?:XCTest)?Devices/({_DEVICE_ID})/")
 _CLONE_NAME = re.compile(r"SIMULATOR_DEVICE_NAME=Clone \d+ of (.+)", re.DOTALL)
 SIMULATOR_SETTLE = 120  # seconds a device takes to boot and fill: until then its build's whole plan stays held
-_simulator_owner: dict[tuple[int, int], str] = {}  # (launchd_sim's pid, start) -> the build it belongs to
+# (launchd_sim's pid, start) -> the build it belongs to and that attempt's supervisor start (a retry keeps its ID)
+_simulator_owner: dict[tuple[int, int], tuple[str, int]] = {}
 
 
 def _booted_simulators(stats: dict) -> dict[int, tuple[str, str | None]]:
@@ -695,9 +695,10 @@ def _device_name(device: str) -> str | None:
     """A Simulator device's name, from its own record (what `simctl list` shows)."""
     try:
         with open(os.path.expanduser(f"~/Library/Developer/CoreSimulator/Devices/{device}/device.plist"), "rb") as f:
-            return plistlib.load(f).get("name")
-    except (OSError, ValueError, AttributeError, ExpatError):
+            name = plistlib.load(f).get("name")
+    except Exception:  # missing, damaged or half written: its clones are nobody's, and the tick goes on
         return None
+    return name if isinstance(name, str) else None
 
 
 def _simulator_memory(booted: dict[int, tuple[str, str | None]], trees: dict[str, list[int]],
@@ -706,11 +707,12 @@ def _simulator_memory(booted: dict[int, tuple[str, str | None]], trees: dict[str
     after the build started and a process of that build, and of no other, names its ID on its command
     line (`simctl boot <id>`, `xcodebuild -destination id=<id>`), or the ID of the device it is a
     clone of. The environment doesn't count: a CI job's can name other tests' devices. Once found, a
-    device stays its build's until either ends.
+    device stays with that attempt of the build until either ends.
     It counts once it has been up for SIMULATOR_SETTLE: letting go of the plan while the device is still
     filling would offer another build the room it is about to use."""
     current = {(pid, stats[pid][0]) for pid in booted}
-    for key in [k for k, job in _simulator_owner.items() if k not in current or job not in trees]:
+    for key in [k for k, (job, start) in _simulator_owner.items()
+                if k not in current or job not in trees or starts.get(job) != start]:
         del _simulator_owner[key]
     named: dict[str, tuple[set, set]] = {}  # job: the device IDs on its command lines, and those devices' names
     for pid, (device, original) in booted.items():
@@ -728,12 +730,12 @@ def _simulator_memory(booted: dict[int, tuple[str, str | None]], trees: dict[str
                 named[job] = ids, {_device_name(i) for i in ids} - {None}
             ids, names = named[job]
             if device in ids or original in names:
-                claims.append(job)
+                claims.append((job, since))
         if len(claims) == 1:
             _simulator_owner[pid, booted_at] = claims[0]
     out: dict[str, int] = {}
     for pid in booted:
-        job = _simulator_owner.get((pid, stats[pid][0]))
+        job, _ = _simulator_owner.get((pid, stats[pid][0]), (None, None))
         if job is None or now - stats[pid][0] / 1e6 < SIMULATOR_SETTLE:
             continue
         seen, todo = {pid}, [pid]
