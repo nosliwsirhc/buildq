@@ -665,6 +665,59 @@ def proc_tree_info(root_pid: int | None, root_start: int | None, job: str) -> di
     }
 
 
+_SIMULATOR_ID = re.compile(r"/Devices/([0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12})/")
+_simulator_owner: dict[tuple[int, int], str] = {}  # (launchd_sim's pid, start) -> the build it belongs to
+
+
+def _booted_simulators(stats: dict) -> dict[int, str]:
+    """{launchd_sim's pid: device ID} of this user's booted Simulator devices. launchd starts each
+    one, so it is outside the tree of the build that asked for it. Test clones (XCTestDevices) are
+    left out: they have IDs of their own, which no command line names."""
+    out = {}
+    for pid, info in _darwin.all_kinfo(UID).items():
+        if info[5] == "launchd_sim" and pid in stats:
+            found = _SIMULATOR_ID.search(" ".join(_darwin.proc_cmdline(pid)))
+            if found:
+                out[pid] = found[1].upper()
+    return out
+
+
+def _simulator_memory(booted: dict[int, str], trees: dict[str, list[int]], starts: dict[str, int | None],
+                      stats: dict, children: dict) -> dict[str, int]:
+    """{job: memory of the Simulator devices that are its own}. A device is a build's when it booted
+    after the build started and a process of the build names its ID on its command line (`simctl boot
+    <id>`, `xcodebuild -destination id=<id>`). The environment doesn't count: a CI job's can name other
+    tests' devices. Once found, a device stays its build's until either ends."""
+    current = {(pid, stats[pid][0]) for pid in booted}
+    for key in [k for k, job in _simulator_owner.items() if k not in current or job not in trees]:
+        del _simulator_owner[key]
+    unowned = {pid: device for pid, device in booted.items() if (pid, stats[pid][0]) not in _simulator_owner}
+    for job, tree in trees.items():
+        since = starts.get(job)
+        mine = {pid: device for pid, device in unowned.items() if since is not None and stats[pid][0] >= since}
+        if not mine:
+            continue
+        named = " ".join(arg for pid in tree for arg in proc_cmdline(pid)).upper()
+        for pid, device in mine.items():
+            if device in named:
+                _simulator_owner[pid, stats[pid][0]] = job
+                del unowned[pid]
+    out: dict[str, int] = {}
+    for pid in booted:
+        job = _simulator_owner.get((pid, stats[pid][0]))
+        if job is None:
+            continue
+        seen, todo = {pid}, [pid]
+        while todo:
+            cur = todo.pop()
+            mem = proc_memory(cur)
+            out[job] = out.get(job, 0) + (mem[0] if mem is not None else 0)
+            new = [c for c in children.get(cur, ()) if c not in seen]
+            seen.update(new)
+            todo.extend(new)
+    return out
+
+
 def proc_trees_snapshot(jobs: dict[str, tuple[int | None, int | None]]) -> dict[str, dict]:
     """Single-pass /proc CPU, memory, swap, PID-list, and stop-state measurement for all active
     non-cgroup builds at once. Reads stat in top-down parent-before-child BFS order so a child
@@ -674,8 +727,13 @@ def proc_trees_snapshot(jobs: dict[str, tuple[int | None, int | None]]) -> dict[
     stats, children, by_sid = _scan_own_stats()
     clk = max(1, CLK_TCK)
     out: dict[str, dict] = {}
-    for job_id, (root_pid, root_start) in jobs.items():
-        tree, sup_alive = _collect_tree(root_pid, root_start, job_id, stats, children, by_sid)
+    trees = {job_id: _collect_tree(root_pid, root_start, job_id, stats, children, by_sid)
+             for job_id, (root_pid, root_start) in jobs.items()}
+    simulators = _simulator_memory(_booted_simulators(stats), {job_id: tree for job_id, (tree, _) in trees.items()},
+                                   {job_id: start for job_id, (_, start) in jobs.items()},
+                                   stats, children) if DARWIN else {}
+    for job_id, (root_pid, _) in jobs.items():
+        tree, sup_alive = trees[job_id]
         if not tree:
             continue
         ticks = 0
@@ -719,6 +777,7 @@ def proc_trees_snapshot(jobs: dict[str, tuple[int | None, int | None]]) -> dict[
             "cpu_usec": int(ticks * 1_000_000 // clk),
             "mem": mem,
             "swap": swap,
+            "simulator": simulators.get(job_id, 0),
             "mem_ok": mem_failed == 0,
             "pids": live,
             "descendants": descendants,

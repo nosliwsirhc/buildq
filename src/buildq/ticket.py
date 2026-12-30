@@ -53,7 +53,7 @@ class Ticket:
                "past_peak_attempts", "past_peak_over", "past_peak_most_over", "past_peak_freed",
                "past_peak_unknown", "past_peak_released", "release_est", "release_oom_base", "release_breach",
                "release_open_at_gap", "write_dirs", "ci_stops", "yields_to", "yield_until", "thread_id",
-               "slots", "workspace_base", "slot", "ran_in")
+               "slots", "workspace_base", "slot", "ran_in", "sim_peak")
 
     def __init__(self, tid: str, argv: list[str], cwd: str, lane: str, key: str, submitted: float,
                  directory: str | None):
@@ -138,6 +138,7 @@ class Ticket:
         self.elastic = False
         self.max_log = 0
         self.mem_peak = 0
+        self.sim_peak = 0  # the most its Simulator devices used (sim_now)
         self.peak_mem_cores = 0
         self.peak_cores = 0.0
         self.avg_cores = 0.0
@@ -241,6 +242,7 @@ class Ticket:
         self.samples: collections.deque = collections.deque()
         self.cores_now = 0.0
         self.mem_now = 0
+        self.sim_now = 0  # what its Simulator devices use, outside its process tree (macOS): never in its peak or plan
         self.cpu_usec = 0
         self.cpu_usec_base = None
         self.oom_base = 0
@@ -351,6 +353,8 @@ class Ticket:
             mem_ok = bool(proc_sample.get("mem_ok", True))
             need = proc_sample["mem"]
             swap = proc_sample["swap"]
+            self.sim_now = proc_sample.get("simulator", 0)
+            self.sim_peak = max(self.sim_peak, self.sim_now)
             oom = (self.oom_base or 0) + self.oom_kills
             self._pids = proc_sample.get("pids") or []
             self.stop_sample_at = now
@@ -456,6 +460,7 @@ class Ticket:
             "want": self.want, "need": self.need, "granted": self.granted, "elastic": self.elastic,
             "rigid": self.rigid, "cold": self.cold, "expected": self.expected,
             "cores_now": round(self.cores_now, 2), "mem_now": self.mem_now, "mem_peak": self.mem_peak,
+            "sim_now": self.sim_now, "sim_peak": self.sim_peak,
             "peak_cores": round(self.peak_cores, 2), "avg_cores": round(self.avg_cores, 2),
             "measured": self.measured, "exit": self.exit, "oom": self.oom, "timed_out": self.timed_out,
             "mem_wait_some": round(self.mem_wait_some, 1), "mem_wait_full": round(self.mem_wait_full, 1),

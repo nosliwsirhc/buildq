@@ -2296,5 +2296,84 @@ lane = "dotnet"
 
 
 
+class SimulatorMemory(DaemonCase):
+    """A Simulator device runs outside the build's tree (macOS): its memory counts as grown into, once."""
+
+    ONE, TWO = "F9FFAB2C-1F03-40CE-B844-D8AA31972BDD", "4090AC99-8B5C-4D15-89AF-AB6446F5375B"
+
+    def setUp(self):
+        super().setUp()
+        machine._simulator_owner.clear()
+        self.addCleanup(machine._simulator_owner.clear)
+        self.args = {}
+        # pid: (start, state, ppid): two builds (10 and 20) and two devices, each with a child
+        self.stats = {10: (100, "S", 1), 11: (110, "S", 10), 20: (100, "S", 1), 21: (110, "S", 20),
+                      50: (200, "S", 1), 51: (201, "S", 50), 60: (200, "S", 1), 61: (201, "S", 60)}
+        self.booted = {50: self.ONE, 60: self.TWO}
+        self.trees, self.starts = {"a": [10, 11], "b": [20, 21]}, {"a": 100, "b": 100}
+
+    def memory(self):
+        children = {}
+        for pid, (_, _, parent) in self.stats.items():
+            children.setdefault(parent, []).append(pid)
+        with mock.patch.object(machine, "proc_cmdline", side_effect=lambda pid: self.args.get(pid, [])), \
+                mock.patch.object(machine, "proc_memory", side_effect=lambda pid: (pid * GIB, 0)):
+            return machine._simulator_memory(self.booted, self.trees, self.starts, self.stats, children)
+
+    def test_each_build_gets_the_device_it_names(self):
+        self.args = {11: ["xcodebuild", "-destination", f"id={self.ONE}"], 21: ["simctl", "boot", self.TWO.lower()]}
+        self.assertEqual(self.memory(), {"a": 101 * GIB, "b": 121 * GIB})
+
+    def test_a_device_nobody_names_is_nobodys(self):
+        self.assertEqual(self.memory(), {})
+
+    def test_a_device_booted_before_the_build_isnt_its_own(self):
+        self.args = {11: ["xcodebuild", "-destination", f"id={self.ONE}"]}
+        self.starts["a"] = 201
+        self.assertEqual(self.memory(), {})
+
+    def test_a_device_stays_its_builds_until_either_ends(self):
+        self.args = {11: ["simctl", "boot", self.ONE]}
+        self.memory()
+        self.args = {21: ["xcodebuild", "-destination", f"id={self.ONE}"]}  # a's command ended; b names it later
+        self.assertEqual(self.memory(), {"a": 101 * GIB})
+        del self.trees["a"]
+        self.assertEqual(self.memory(), {"b": 101 * GIB})
+        self.booted = {60: self.TWO}
+        self.assertEqual(self.memory(), {})
+        self.assertEqual(machine._simulator_owner, {})
+
+    def running(self, **values):
+        t = self.submit()
+        t.state, t.started, t.est_mem, t.mem_now = "running", self.now, 7 * GIB, GIB // 2
+        for name, value in values.items():
+            setattr(t, name, value)
+        return t
+
+    def test_what_a_device_uses_isnt_held_again(self):
+        t = self.running()
+        self.assertEqual(self.daemon.still_to_grow(t, self.now), 7 * GIB - GIB // 2)
+        t.sim_now = 2 * GIB
+        self.assertEqual(self.daemon.still_to_grow(t, self.now), 5 * GIB - GIB // 2)
+        t.sim_now = 14 * GIB
+        self.assertEqual(self.daemon.still_to_grow(t, self.now), 0)
+
+    def test_what_a_build_gives_back_stays_within_its_plan(self):
+        t = self.running()
+        self.assertEqual(self.daemon.gives_back(t, self.now), 7 * GIB)
+        for used in (2, 14):
+            t.sim_now = used * GIB
+            self.assertEqual(self.daemon.gives_back(t, self.now), 7 * GIB)
+
+    def test_a_device_never_changes_the_builds_own_peak(self):
+        t = self.running(mem_peak=0)
+        sample = {"cpu_usec": 1, "mem": GIB, "swap": 0, "mem_ok": True, "pids": [], "simulator": 14 * GIB}
+        t.measure(self.now + 1, proc_sample=sample)
+        self.assertEqual((t.mem_now, t.mem_peak, t.sim_now, t.sim_peak), (GIB, GIB, 14 * GIB, 14 * GIB))
+        t.measure(self.now + 2, proc_sample={**sample, "simulator": 0})  # it shut down: the plan is held again
+        self.assertEqual((t.sim_now, t.sim_peak), (0, 14 * GIB))
+        self.assertEqual(self.daemon.still_to_grow(t, self.now + 2), 6 * GIB)
+
+
 if __name__ == "__main__":
     unittest.main()

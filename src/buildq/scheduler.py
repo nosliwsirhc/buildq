@@ -284,7 +284,7 @@ class SchedulerMixin:
                 self.last_freeze = now
         elif [t for t in frozen if t.id not in thawing] and now - self.last_freeze >= self.FREEZE_SECONDS:
             t = min((t for t in frozen if t.id not in thawing), key=lambda t: t.frozen_at or 0)
-            if avail > floor + max(0, t.est_mem - t.mem_now):
+            if avail > floor + max(0, t.est_mem - t.mem_now - t.sim_now):
                 self.freeze(t, False, now, f"{common.fmt_size(m.mem_available)} of memory is free again")
                 self.last_freeze = now
 
@@ -512,7 +512,7 @@ class SchedulerMixin:
             # already cover the shortfall (e.g. a short CI step started just before this one), wait
             # for them rather than stopping a long-running build and throwing its work away.
             soon_free = sum(
-                t.mem_now + self.still_to_grow(t, now)
+                self.gives_back(t, now)
                 for t in running
                 if not t.flock and t.state == "running" and not t.frozen
                 and t.expected is not None and t.started is not None
@@ -530,7 +530,7 @@ class SchedulerMixin:
                       and t.requeues - t.ci_stops < 3
                       and not (spare and now - t.started - self.paused_for(t, now) >= spare)  # far along: spared
                       and not (protect and self.was_overdue(t))]  # its turn came first (#38)
-            gives = {t.id: t.mem_now + self.still_to_grow(t, now) for t in builds}  # what admission sets aside
+            gives = {t.id: self.gives_back(t, now) for t in builds}  # what admission sets aside
             newest = sorted(builds, key=lambda t: t.started, reverse=True)
             chosen = next(([t] for t in newest if gives[t.id] >= short), None)
             if chosen is None:
@@ -619,8 +619,10 @@ class SchedulerMixin:
         release_after_peak = true, a build released past its peak (past_peak_hold) is held to what its
         command's runs used after their peaks instead. In "shadow" mode the same is worked out and
         recorded, but the full room stays held; a decision made in shadow mode never takes effect,
-        even if the mode is switched on later."""
-        full = max(0, t.est_mem - t.mem_now)
+        even if the mode is switched on later. What its Simulator devices use (macOS) counts as grown
+        into: it is already gone from what the machine has free, so holding room for it too would
+        count it twice."""
+        full = max(0, t.est_mem - t.mem_now - t.sim_now)
         if not self.cfg.release_after_peak and t.release_at is not None and not t.release_revoked:
             t.release_revoked, t.release_end = True, round(max(0.0, now - (t.started or now)), 1)  # switched off
             self.save(t)
@@ -629,7 +631,12 @@ class SchedulerMixin:
         hold = self.past_peak_hold(t, now)
         if hold is None or self.cfg.release_after_peak is not True or not t.released:  # ("shadow")
             return full
-        return max(0, min(t.est_mem, hold) - t.mem_now)
+        return max(0, min(t.est_mem, hold) - t.mem_now - t.sim_now)
+
+    def gives_back(self, t: Ticket, now: float) -> int:
+        """The memory that comes free when a build ends: what it uses and what is held for it. A
+        Simulator device counts up to the build's plan (its footprint overstates what it frees)."""
+        return max(t.mem_now, min(t.mem_now + t.sim_now, t.est_mem)) + self.still_to_grow(t, now)
 
     def past_peak_hold(self, t: Ticket, now: float) -> int | None:
         """The memory to keep held for a build that is past its peak, or None. It is past its peak
