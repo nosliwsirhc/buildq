@@ -204,9 +204,11 @@ ends.
 
 **Simulators (macOS).** launchd starts a Simulator device (`launchd_sim`), so it is outside the tree
 of the test that booted it, while `MemAvailable` already reflects it. Without `simulator_now` a test's
-whole plan stayed held on top of a device using 10 GB. A device is a build's when a process in
-that build's tree, and in no other's at the time, names its ID on its command line, even if it was
-already booted. It stays with that attempt until either ends. Parallel tests shut that device down
+whole plan stayed held on top of a device using 10 GB. A device is a build's when it booted
+after the build started and a process in that build's tree, and in no other's at the time, names its ID
+on its command line. One that was already booted counts only for `xcodebuild test-without-building`: a
+build that names a device only to compile for it needs its plan. A device stays with that attempt until
+either ends (a restarted daemon works it out again). Parallel tests shut that device down
 and run in clones made since the build started, which are matched by the name they carry ("Clone 1 of
 <name>"). A device's memory only lowers `growth`, and only once it and the build have both been up for
 two minutes (`SIMULATOR_SETTLE`), so the plan stays held while the device or its app fills. It is left out of peaks, plans, `MemoryMax` and the memory give-back on purpose: a

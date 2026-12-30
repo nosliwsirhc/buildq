@@ -244,6 +244,7 @@ runner can measure the build tree. A Simulator device runs outside it: when a pr
 the build names the device's ID on its command line (`simctl boot <id>`, `xcodebuild
 -destination id=<id>`), `buildq status` shows what the device uses once it and the build
 have both been up for two minutes, and that counts toward the memory held for the build.
+A device that was already on counts only for `xcodebuild test-without-building`.
 It never changes the build's peak or its later plans. The clones that parallel tests run in
 count with the device they were made from. Devices chosen by name and Xcode's own services
 only show up in overall usage.
