@@ -283,6 +283,9 @@ def print_ticket(row: dict) -> None:
     if row["state"] in ("starting", "running") and row.get("measured"):
         print(f"  using     {row['cores_now']:.1f} cores, {fmt_size(row['mem_now'])} now; "
               f"peak {fmt_size(row['mem_peak'])}, {row['peak_cores']:.1f} cores")
+        if row.get("sim_now"):
+            print(f"  simulator {fmt_size(row['sim_now'])} now; peak {fmt_size(row.get('sim_peak') or 0)} "
+                  "(outside the build, and not in its plan)")
     elif row["state"] in FINISHED and row.get("measured"):
         print(f"  used      peak {fmt_size(row['mem_peak'])}, {row['peak_cores']:.1f} cores at most, "
               f"{row['avg_cores']:.1f} on average")
@@ -332,6 +335,8 @@ def print_overview(s: dict) -> None:
             cores = f"{r['cores_now']:.1f}/{r['granted'] or r['est_cores']:g} cores" if r["measured"] else f"~{r['est_cores']:g} cores"
             memory = f"{fmt_size(r['mem_now'])}/{fmt_size(r['est_mem'])}" if r["measured"] else f"~{fmt_size(r['est_mem'])}"
             use, tag = f"{cores} {memory}", "  [paused: memory is short]" if r.get("frozen") else ""
+            if r.get("sim_now"):
+                tag += f"  [its simulator: {fmt_size(r['sim_now'])}]"
         print(f"  {r['short']:<9} {r['lane']:<6} {fmt_age(r['elapsed']):>6}  {use:<22} {title(r)}{tag}")
     print(f"queued {len(queued)}")
     for r in queued:

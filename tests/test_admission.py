@@ -2,6 +2,7 @@
 
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -2294,6 +2295,118 @@ lane = "dotnet"
         self.assertEqual(parallel["DOTNET_PROCESSOR_COUNT"], str(t.granted))
         self.assertEqual(parallel["MSBUILDDISABLENODEREUSE"], "1")
 
+
+
+class SimulatorMemory(DaemonCase):
+    """A Simulator device runs outside the build's tree (macOS): its memory counts as grown into, once."""
+
+    ONE, TWO = "F9FFAB2C-1F03-40CE-B844-D8AA31972BDD", "4090AC99-8B5C-4D15-89AF-AB6446F5375B"
+
+    def setUp(self):
+        super().setUp()
+        machine._simulator_owner.clear()
+        self.addCleanup(machine._simulator_owner.clear)
+        self.args, self.at = {}, 1000.0
+        # pid: (start, state, ppid): two builds (10 and 20) and two devices, each with a child
+        self.stats = {10: (100, "S", 1), 11: (110, "S", 10), 20: (100, "S", 1), 21: (110, "S", 20),
+                      50: (200, "S", 1), 51: (201, "S", 50), 60: (200, "S", 1), 61: (201, "S", 60)}
+        self.booted = {50: (self.ONE, None), 60: (self.TWO, None)}
+        self.names = {}
+        self.trees, self.starts = {"a": [10, 11], "b": [20, 21]}, {"a": 100, "b": 100}
+
+    def memory(self):
+        children = {}
+        for pid, (_, _, parent) in self.stats.items():
+            children.setdefault(parent, []).append(pid)
+        with mock.patch.object(machine, "proc_cmdline", side_effect=lambda pid: self.args.get(pid, [])), \
+                mock.patch.object(machine, "_device_name", side_effect=self.names.get), \
+                mock.patch.object(machine, "proc_memory", side_effect=lambda pid: (pid * GIB, 0)):
+            return machine._simulator_memory(self.booted, self.trees, self.starts, self.stats, children, self.at)
+
+    def test_each_build_gets_the_device_it_names(self):
+        self.args = {11: ["xcodebuild", "-destination", f"id={self.ONE}"], 21: ["simctl", "boot", self.TWO.lower()]}
+        self.assertEqual(self.memory(), {"a": 101 * GIB, "b": 121 * GIB})
+
+    def test_a_device_counts_once_it_has_filled(self):
+        self.args = {11: ["simctl", "boot", self.ONE]}
+        self.at = 60.0
+        self.assertEqual(self.memory(), {})
+        self.args, self.at = {}, 121.0  # named while it booted: still a's
+        self.assertEqual(self.memory(), {"a": 101 * GIB})
+
+    CLONED, OTHER = "A44579AF-4E47-4D53-9E44-72B4D7871D65", "F01B4B11-C4BD-4E69-B327-EB839D61338B"
+
+    def test_clones_belong_to_the_build_that_names_their_original(self):
+        self.booted = {50: (self.ONE, "CI phone"), 60: (self.TWO, "CI phone")}
+        self.args = {11: ["xcodebuild", "-destination", f"id={self.CLONED}"], 21: ["xcodebuild", f"id={self.OTHER}"]}
+        self.names = {self.CLONED: "CI phone", self.OTHER: "CI phone 2"}
+        self.assertEqual(self.memory(), {"a": 222 * GIB})
+
+    def test_a_clone_two_builds_could_own_is_nobodys(self):
+        self.booted = {50: (self.ONE, "iPhone 18 Pro")}
+        self.args = {11: ["xcodebuild", f"id={self.CLONED}"], 21: ["xcodebuild", f"id={self.OTHER}"]}
+        self.names = {self.CLONED: "iPhone 18 Pro", self.OTHER: "iPhone 18 Pro"}
+        self.assertEqual(self.memory(), {})
+
+    def test_a_retry_doesnt_inherit_the_device_of_the_attempt_before(self):
+        self.args = {11: ["simctl", "boot", self.ONE]}
+        self.assertEqual(self.memory(), {"a": 101 * GIB})
+        self.starts["a"] = 300  # stopped and started again under the same ID; the device stayed up
+        self.assertEqual(self.memory(), {})
+
+    def test_a_device_record_that_cant_be_read_has_no_name(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"HOME": home}):
+            self.assertIsNone(machine._device_name(self.ONE))  # no record
+            folder = os.path.join(home, "Library/Developer/CoreSimulator/Devices", self.ONE)
+            os.makedirs(folder)
+            for record, name in ((plistlib.dumps({"name": "CI phone"}), "CI phone"), (b"", None), (b"<plist><dict>", None),
+                                 (plistlib.dumps({"name": []}), None), (plistlib.dumps([]), None)):
+                with open(os.path.join(folder, "device.plist"), "wb") as f:
+                    f.write(record)
+                self.assertEqual(machine._device_name(self.ONE), name, record)
+
+    def test_a_device_nobody_names_is_nobodys(self):
+        self.assertEqual(self.memory(), {})
+
+    def test_a_device_booted_before_the_build_isnt_its_own(self):
+        self.args = {11: ["xcodebuild", "-destination", f"id={self.ONE}"]}
+        self.starts["a"] = 201
+        self.assertEqual(self.memory(), {})
+
+    def test_a_device_stays_its_builds_until_either_ends(self):
+        self.args = {11: ["simctl", "boot", self.ONE]}
+        self.memory()
+        self.args = {21: ["xcodebuild", "-destination", f"id={self.ONE}"]}  # a's command ended; b names it later
+        self.assertEqual(self.memory(), {"a": 101 * GIB})
+        del self.trees["a"]
+        self.assertEqual(self.memory(), {"b": 101 * GIB})
+        self.booted = {60: (self.TWO, None)}
+        self.assertEqual(self.memory(), {})
+        self.assertEqual(machine._simulator_owner, {})
+
+    def running(self, **values):
+        t = self.submit()
+        t.state, t.started, t.est_mem, t.mem_now = "running", self.now, 7 * GIB, GIB // 2
+        for name, value in values.items():
+            setattr(t, name, value)
+        return t
+
+    def test_what_a_device_uses_isnt_held_again(self):
+        t = self.running()
+        self.assertEqual(self.daemon.still_to_grow(t, self.now), 7 * GIB - GIB // 2)
+        t.sim_now = 2 * GIB
+        self.assertEqual(self.daemon.still_to_grow(t, self.now), 5 * GIB - GIB // 2)
+        t.sim_now = 14 * GIB
+        self.assertEqual(self.daemon.still_to_grow(t, self.now), 0)
+
+    def test_a_device_never_changes_the_builds_own_peak(self):
+        t = self.running(mem_peak=0)
+        sample = {"cpu_usec": 1, "mem": GIB, "swap": 0, "mem_ok": True, "pids": [], "simulator": 14 * GIB}
+        t.measure(self.now + 1, proc_sample=sample)
+        self.assertEqual((t.mem_now, t.mem_peak, t.sim_now, t.sim_peak), (GIB, GIB, 14 * GIB, 14 * GIB))
+        t.measure(self.now + 2, proc_sample={**sample, "simulator": 0})  # it shut down: the plan is held again
+        self.assertEqual((t.sim_now, t.sim_peak), (0, 14 * GIB))
+        self.assertEqual(self.daemon.still_to_grow(t, self.now + 2), 6 * GIB)
 
 
 if __name__ == "__main__":

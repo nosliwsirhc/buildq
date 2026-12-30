@@ -240,8 +240,14 @@ The queue sets `-jobs` for Xcode and `-j` for Swift when it starts a build. With
 `test_threads = true`, the grant also limits parallel test workers. Explicit counts win.
 Xcode schedules individual build tasks and manages its own services. A build started
 by clicking Run in Xcode contributes to machine load but has no ticket. The direct
-runner can measure the build tree, while Simulator and Xcode services outside that
-tree may only show up in overall usage.
+runner can measure the build tree. A Simulator device runs outside it: when a process of
+the build names the device's ID on its command line (`simctl boot <id>`, `xcodebuild
+-destination id=<id>`) and the device booted after the build started, `buildq status`
+shows what the device uses from two minutes after it booted, and that counts toward the
+memory held for the build. It
+never changes the build's peak or its later plans. The clones that parallel tests run in
+count with the device they were made from. Devices chosen by name and Xcode's own services
+only show up in overall usage.
 
 Keep `-derivedDataPath` or Swift's `--scratch-path` stable per checkout. Exclusive lanes
 in the same workspace group take turns writing a shared output directory. For tests

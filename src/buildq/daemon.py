@@ -824,6 +824,7 @@ class Daemon(GitHubMixin, SchedulerMixin):
         t.frozen_at = None
         t.samples.clear()
         t.cores_now, t.mem_now, t.cpu_usec, t.grant_area = 0.0, 0, 0, 0.0
+        t.sim_now = t.sim_peak = 0
         t.mem_peak, t.peak_cores, t.peak_mem_cores = 0, 0.0, 0
         t.peak_at, t.tail, t.trace, t.trace_merges, t.released = 0.0, 0, [], 1, False
         t.release_at, t.release_hold, t.after_release_peak, t.release_revoked = None, 0, 0, False
@@ -1276,7 +1277,8 @@ class Daemon(GitHubMixin, SchedulerMixin):
             waits = (f"; waited on memory {t.mem_wait_some:.0f}s ({t.mem_wait_full:.0f}s with all of it waiting)"
                      f"{', and went over its MemoryHigh' if t.mem_high else ''}")
         common.log(f"{t.state} {t.id} (exit {t.exit}{', killed for memory' if t.oom else ''}"
-            f"{'; ' + t.error if t.error else ''}) after {wall:.0f}s: peak {common.fmt_size(t.mem_peak)}, "
+            f"{'; ' + t.error if t.error else ''}) after {wall:.0f}s: peak {common.fmt_size(t.mem_peak)}"
+            f"{f' and {common.fmt_size(t.sim_peak)} in its simulator' if t.sim_peak else ''}, "
             f"{t.peak_cores:.1f} cores at most, {t.avg_cores:.1f} on average, {t.max_granted} given{waits}")
 
     def record_outcome(self, t: Ticket, wall: float) -> None:

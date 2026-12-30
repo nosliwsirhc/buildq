@@ -1140,7 +1140,7 @@ def draw_running(c: Canvas, y: int, x: int, h: int, w: int, snap: dict, running:
         mem_now, growth = holds.get(row["id"], (s.get("mem", row.get("mem_now") or 0) or 0, 0))
         if row.get("released") is False:  # (nothing let go: the rest of its plan is held, whatever the samples'
             # timing; an older daemon doesn't say, and then its total, shared out, stands)
-            growth = max(growth, (row.get("est_mem") or 0) - mem_now)
+            growth = max(growth, (row.get("est_mem") or 0) - mem_now - (row.get("sim_now") or 0))
         peak, plan = max(row.get("mem_peak") or 0, mem_now), row.get("est_mem") or 0
         cells_now = round(min(1.0, mem_now / plan) * 8) if plan else 0  # its plan: ▓ used, ▒ held, · let go
         cells_held = max(0, round(min(1.0, (mem_now + growth) / plan) * 8) - cells_now) if plan else 0
