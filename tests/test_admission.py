@@ -2348,11 +2348,13 @@ class SimulatorMemory(DaemonCase):
         self.names = {self.CLONED: "iPhone 18 Pro", self.OTHER: "iPhone 18 Pro"}
         self.assertEqual(self.memory(), {})
 
-    def test_a_retry_doesnt_inherit_the_device_of_the_attempt_before(self):
+    def test_a_retry_has_to_name_the_device_again(self):
         self.args = {11: ["simctl", "boot", self.ONE]}
         self.assertEqual(self.memory(), {"a": 101 * GIB})
-        self.starts["a"] = 300  # stopped and started again under the same ID; the device stayed up
+        self.args, self.starts["a"] = {}, 300  # started again under the same ID; the device stayed up
         self.assertEqual(self.memory(), {})
+        self.args = {11: ["xcodebuild", "test-without-building", "-destination", f"id={self.ONE}"]}
+        self.assertEqual(self.memory(), {"a": 101 * GIB})
 
     def test_a_device_record_that_cant_be_read_has_no_name(self):
         with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"HOME": home}):
@@ -2368,8 +2370,26 @@ class SimulatorMemory(DaemonCase):
     def test_a_device_nobody_names_is_nobodys(self):
         self.assertEqual(self.memory(), {})
 
-    def test_a_device_booted_before_the_build_isnt_its_own(self):
-        self.args = {11: ["xcodebuild", "-destination", f"id={self.ONE}"]}
+    def test_a_device_already_booted_counts_for_a_test_run_once_it_has_settled(self):
+        self.args = {11: ["xcodebuild", "test-without-building", "-destination", f"platform=iOS Simulator,id={self.ONE}"]}
+        self.starts["a"] = 900_000_000  # (microseconds) long after the device booted
+        self.at = 1019.0
+        self.assertEqual(self.memory(), {})
+        self.at = 1020.0
+        self.assertEqual(self.memory(), {"a": 101 * GIB})
+
+    def test_a_device_already_booted_isnt_the_builds_that_only_names_it(self):
+        self.starts["a"] = 201
+        for args in (["xcodebuild", "build", "-destination", f"id={self.ONE}"],
+                     ["xcodebuild", "build-for-testing", "-destination", f"id={self.ONE}"],
+                     ["xcodebuild", "test", "-destination", f"id={self.ONE}"],  # it compiles first
+                     ["sh", "-c", f"echo skipping test-without-building on {self.ONE}; cargo build"]):
+            self.args = {11: args}
+            self.assertEqual(self.memory(), {}, args)
+
+    def test_a_clone_from_before_the_build_isnt_its_own(self):
+        self.booted = {50: (self.ONE, "CI phone")}
+        self.args, self.names = {11: ["xcodebuild", f"id={self.CLONED}"]}, {self.CLONED: "CI phone"}
         self.starts["a"] = 201
         self.assertEqual(self.memory(), {})
 

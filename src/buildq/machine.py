@@ -669,7 +669,7 @@ def proc_tree_info(root_pid: int | None, root_start: int | None, job: str) -> di
 _DEVICE_ID = r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}"
 _DEVICE_PATH = re.compile(rf"/(?:XCTest)?Devices/({_DEVICE_ID})/")
 _CLONE_NAME = re.compile(r"SIMULATOR_DEVICE_NAME=Clone \d+ of (.+)", re.DOTALL)
-SIMULATOR_SETTLE = 120  # seconds a device takes to boot and fill: until then its build's whole plan stays held
+SIMULATOR_SETTLE = 120  # seconds a device, or an app started in it, takes to fill: the whole plan stays held until then
 # (launchd_sim's pid, start) -> the build it belongs to and that attempt's supervisor start (a retry keeps its ID)
 _simulator_owner: dict[tuple[int, int], tuple[str, int]] = {}
 
@@ -706,15 +706,17 @@ def _simulator_memory(booted: dict[int, tuple[str, str | None]], trees: dict[str
     """{job: memory of the Simulator devices that are its own}. A device is a build's when it booted
     after the build started and a process of that build, and of no other, names its ID on its command
     line (`simctl boot <id>`, `xcodebuild -destination id=<id>`), or the ID of the device it is a
-    clone of. The environment doesn't count: a CI job's can name other tests' devices. Once found, a
+    clone of. One that was already booted is a build's only when `xcodebuild test-without-building`
+    names it: other commands may name a device they only compile for, and need their plan. The environment doesn't count: a CI job's can name other tests' devices. Once found, a
     device stays with that attempt of the build until either ends.
-    It counts once it has been up for SIMULATOR_SETTLE: letting go of the plan while the device is still
-    filling would offer another build the room it is about to use."""
+    It counts once the device and the build have both been up for SIMULATOR_SETTLE: letting go of the
+    plan while the device, or the app the build starts in it, is still filling would offer another build the room it is about to use."""
     current = {(pid, stats[pid][0]) for pid in booted}
     for key in [k for k, (job, start) in _simulator_owner.items()
                 if k not in current or job not in trees or starts.get(job) != start]:
         del _simulator_owner[key]
-    named: dict[str, tuple[set, set]] = {}  # job: the device IDs on its command lines, and those devices' names
+    # job: the device IDs on its command lines, those devices' names, and the IDs it only runs tests on
+    named: dict[str, tuple[set, set, set]] = {}
     for pid, (device, original) in booted.items():
         booted_at = stats[pid][0]
         if (pid, booted_at) in _simulator_owner:
@@ -722,21 +724,25 @@ def _simulator_memory(booted: dict[int, tuple[str, str | None]], trees: dict[str
         claims = []
         for job, tree in trees.items():
             since = starts.get(job)
-            if since is None or booted_at < since:
+            if since is None:
                 continue
             if job not in named:
-                line = " ".join(arg for p in tree for arg in proc_cmdline(p))
-                ids = {found.upper() for found in re.findall(_DEVICE_ID, line)}
-                named[job] = ids, {_device_name(i) for i in ids} - {None}
-            ids, names = named[job]
-            if device in ids or original in names:
+                ids, tested = set(), set()
+                for args in map(proc_cmdline, tree):
+                    found = {i.upper() for i in re.findall(_DEVICE_ID, " ".join(args))}
+                    ids |= found
+                    if "test-without-building" in args:
+                        tested |= found
+                named[job] = ids, {_device_name(i) for i in ids} - {None}, tested
+            ids, names, tested = named[job]
+            if device in tested or (booted_at >= since and (device in ids or original in names)):
                 claims.append((job, since))
         if len(claims) == 1:
             _simulator_owner[pid, booted_at] = claims[0]
     out: dict[str, int] = {}
     for pid in booted:
-        job, _ = _simulator_owner.get((pid, stats[pid][0]), (None, None))
-        if job is None or now - stats[pid][0] / 1e6 < SIMULATOR_SETTLE:
+        job, since = _simulator_owner.get((pid, stats[pid][0]), (None, 0))
+        if job is None or now - max(stats[pid][0], since) / 1e6 < SIMULATOR_SETTLE:
             continue
         seen, todo = {pid}, [pid]
         while todo:
