@@ -2309,7 +2309,8 @@ class SimulatorMemory(DaemonCase):
         # pid: (start, state, ppid): two builds (10 and 20) and two devices, each with a child
         self.stats = {10: (100, "S", 1), 11: (110, "S", 10), 20: (100, "S", 1), 21: (110, "S", 20),
                       50: (200, "S", 1), 51: (201, "S", 50), 60: (200, "S", 1), 61: (201, "S", 60)}
-        self.booted = {50: self.ONE, 60: self.TWO}
+        self.booted = {50: (self.ONE, None), 60: (self.TWO, None)}
+        self.names = {}
         self.trees, self.starts = {"a": [10, 11], "b": [20, 21]}, {"a": 100, "b": 100}
 
     def memory(self):
@@ -2317,6 +2318,7 @@ class SimulatorMemory(DaemonCase):
         for pid, (_, _, parent) in self.stats.items():
             children.setdefault(parent, []).append(pid)
         with mock.patch.object(machine, "proc_cmdline", side_effect=lambda pid: self.args.get(pid, [])), \
+                mock.patch.object(machine, "_device_name", side_effect=self.names.get), \
                 mock.patch.object(machine, "proc_memory", side_effect=lambda pid: (pid * GIB, 0)):
             return machine._simulator_memory(self.booted, self.trees, self.starts, self.stats, children, self.at)
 
@@ -2330,6 +2332,20 @@ class SimulatorMemory(DaemonCase):
         self.assertEqual(self.memory(), {})
         self.args, self.at = {}, 121.0  # named while it booted: still a's
         self.assertEqual(self.memory(), {"a": 101 * GIB})
+
+    CLONED, OTHER = "A44579AF-4E47-4D53-9E44-72B4D7871D65", "F01B4B11-C4BD-4E69-B327-EB839D61338B"
+
+    def test_clones_belong_to_the_build_that_names_their_original(self):
+        self.booted = {50: (self.ONE, "CI phone"), 60: (self.TWO, "CI phone")}
+        self.args = {11: ["xcodebuild", "-destination", f"id={self.CLONED}"], 21: ["xcodebuild", f"id={self.OTHER}"]}
+        self.names = {self.CLONED: "CI phone", self.OTHER: "CI phone 2"}
+        self.assertEqual(self.memory(), {"a": 222 * GIB})
+
+    def test_a_clone_two_builds_could_own_is_nobodys(self):
+        self.booted = {50: (self.ONE, "iPhone 18 Pro")}
+        self.args = {11: ["xcodebuild", f"id={self.CLONED}"], 21: ["xcodebuild", f"id={self.OTHER}"]}
+        self.names = {self.CLONED: "iPhone 18 Pro", self.OTHER: "iPhone 18 Pro"}
+        self.assertEqual(self.memory(), {})
 
     def test_a_device_nobody_names_is_nobodys(self):
         self.assertEqual(self.memory(), {})
@@ -2346,7 +2362,7 @@ class SimulatorMemory(DaemonCase):
         self.assertEqual(self.memory(), {"a": 101 * GIB})
         del self.trees["a"]
         self.assertEqual(self.memory(), {"b": 101 * GIB})
-        self.booted = {60: self.TWO}
+        self.booted = {60: (self.TWO, None)}
         self.assertEqual(self.memory(), {})
         self.assertEqual(machine._simulator_owner, {})
 

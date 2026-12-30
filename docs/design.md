@@ -205,7 +205,9 @@ ends.
 **Simulators (macOS).** launchd starts a Simulator device (`launchd_sim`), so it is outside the tree
 of the test that booted it, while `MemAvailable` already reflects it. Without `simulator_now` a test's
 whole plan stayed held on top of a device using 10 GB. A device is a build's when it booted after the
-build started and a process in the build's tree names its ID on its command line. Its memory only
+build started and a process in that build's tree, and in no other's, names its ID on its command line.
+Parallel tests shut that device down and run in clones, which are matched by the name they carry
+("Clone 1 of <name>"). Its memory only
 lowers `growth`, and only from two minutes after it booted (`SIMULATOR_SETTLE`), so the plan stays held
 while the device fills. It is left out of peaks, plans, `MemoryMax` and the memory give-back on purpose: a
 footprint counts compressed and shared pages in full (13.9 GB measured where about 10 came free), so

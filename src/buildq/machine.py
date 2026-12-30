@@ -12,6 +12,7 @@ import ctypes
 import errno
 import math
 import os
+import plistlib
 import re
 import shutil
 import signal
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+from xml.parsers.expat import ExpatError
 
 from .common import DEVNULL, KIB, MIB, UID, thread_id
 
@@ -665,46 +667,70 @@ def proc_tree_info(root_pid: int | None, root_start: int | None, job: str) -> di
     }
 
 
-_SIMULATOR_ID = re.compile(r"/Devices/([0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12})/")
+_DEVICE_ID = r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}"
+_DEVICE_PATH = re.compile(rf"/(?:XCTest)?Devices/({_DEVICE_ID})/")
+_CLONE_NAME = re.compile(r"SIMULATOR_DEVICE_NAME=Clone \d+ of (.+)", re.DOTALL)
 SIMULATOR_SETTLE = 120  # seconds a device takes to boot and fill: until then its build's whole plan stays held
 _simulator_owner: dict[tuple[int, int], str] = {}  # (launchd_sim's pid, start) -> the build it belongs to
 
 
-def _booted_simulators(stats: dict) -> dict[int, str]:
-    """{launchd_sim's pid: device ID} of this user's booted Simulator devices. launchd starts each
-    one, so it is outside the tree of the build that asked for it. Test clones (XCTestDevices) are
-    left out: they have IDs of their own, which no command line names."""
+def _booted_simulators(stats: dict) -> dict[int, tuple[str, str | None]]:
+    """{launchd_sim's pid: (device ID, name of the device it is a clone of)} of this user's booted
+    Simulator devices. launchd starts each one, so it is outside the tree of the build that asked for
+    it. Parallel tests run in clones (XCTestDevices), named "Clone 1 of <name>" after the device the
+    build named, which is itself shut down."""
     out = {}
     for pid, info in _darwin.all_kinfo(UID).items():
-        if info[5] == "launchd_sim" and pid in stats:
-            found = _SIMULATOR_ID.search(" ".join(_darwin.proc_cmdline(pid)))
-            if found:
-                out[pid] = found[1].upper()
+        if info[5] != "launchd_sim" or pid not in stats:
+            continue
+        found = _DEVICE_PATH.search(" ".join(_darwin.proc_cmdline(pid)))
+        if found:
+            env = (e.decode(errors="replace") for e in _darwin.proc_environ(pid) or ())
+            clone = next((m[1] for m in map(_CLONE_NAME.fullmatch, env) if m), None)
+            out[pid] = found[1].upper(), clone
     return out
 
 
-def _simulator_memory(booted: dict[int, str], trees: dict[str, list[int]], starts: dict[str, int | None],
-                      stats: dict, children: dict, now: float) -> dict[str, int]:
+def _device_name(device: str) -> str | None:
+    """A Simulator device's name, from its own record (what `simctl list` shows)."""
+    try:
+        with open(os.path.expanduser(f"~/Library/Developer/CoreSimulator/Devices/{device}/device.plist"), "rb") as f:
+            return plistlib.load(f).get("name")
+    except (OSError, ValueError, AttributeError, ExpatError):
+        return None
+
+
+def _simulator_memory(booted: dict[int, tuple[str, str | None]], trees: dict[str, list[int]],
+                      starts: dict[str, int | None], stats: dict, children: dict, now: float) -> dict[str, int]:
     """{job: memory of the Simulator devices that are its own}. A device is a build's when it booted
-    after the build started and a process of the build names its ID on its command line (`simctl boot
-    <id>`, `xcodebuild -destination id=<id>`). The environment doesn't count: a CI job's can name other
-    tests' devices. Once found, a device stays its build's until either ends.
+    after the build started and a process of that build, and of no other, names its ID on its command
+    line (`simctl boot <id>`, `xcodebuild -destination id=<id>`), or the ID of the device it is a
+    clone of. The environment doesn't count: a CI job's can name other tests' devices. Once found, a
+    device stays its build's until either ends.
     It counts once it has been up for SIMULATOR_SETTLE: letting go of the plan while the device is still
     filling would offer another build the room it is about to use."""
     current = {(pid, stats[pid][0]) for pid in booted}
     for key in [k for k, job in _simulator_owner.items() if k not in current or job not in trees]:
         del _simulator_owner[key]
-    unowned = {pid: device for pid, device in booted.items() if (pid, stats[pid][0]) not in _simulator_owner}
-    for job, tree in trees.items():
-        since = starts.get(job)
-        mine = {pid: device for pid, device in unowned.items() if since is not None and stats[pid][0] >= since}
-        if not mine:
+    named: dict[str, tuple[set, set]] = {}  # job: the device IDs on its command lines, and those devices' names
+    for pid, (device, original) in booted.items():
+        booted_at = stats[pid][0]
+        if (pid, booted_at) in _simulator_owner:
             continue
-        named = " ".join(arg for pid in tree for arg in proc_cmdline(pid)).upper()
-        for pid, device in mine.items():
-            if device in named:
-                _simulator_owner[pid, stats[pid][0]] = job
-                del unowned[pid]
+        claims = []
+        for job, tree in trees.items():
+            since = starts.get(job)
+            if since is None or booted_at < since:
+                continue
+            if job not in named:
+                line = " ".join(arg for p in tree for arg in proc_cmdline(p))
+                ids = {found.upper() for found in re.findall(_DEVICE_ID, line)}
+                named[job] = ids, {_device_name(i) for i in ids} - {None}
+            ids, names = named[job]
+            if device in ids or original in names:
+                claims.append(job)
+        if len(claims) == 1:
+            _simulator_owner[pid, booted_at] = claims[0]
     out: dict[str, int] = {}
     for pid in booted:
         job = _simulator_owner.get((pid, stats[pid][0]))

@@ -245,8 +245,9 @@ the build names the device's ID on its command line (`simctl boot <id>`, `xcodeb
 -destination id=<id>`) and the device booted after the build started, `buildq status`
 shows what the device uses from two minutes after it booted, and that counts toward the
 memory held for the build. It
-never changes the build's peak or its later plans. Devices chosen by name, test clones and
-Xcode's own services only show up in overall usage.
+never changes the build's peak or its later plans. The clones that parallel tests run in
+count with the device they were made from. Devices chosen by name and Xcode's own services
+only show up in overall usage.
 
 Keep `-derivedDataPath` or Swift's `--scratch-path` stable per checkout. Exclusive lanes
 in the same workspace group take turns writing a shared output directory. For tests
